@@ -88,6 +88,8 @@ func statusColor(status string) string {
 	switch strings.ToLower(status) {
 	case "running", "deployed", "succeeded", "ready", "passed":
 		return "● " + status
+	case "paused":
+		return "◐ " + status
 	case "creating", "deploying", "awaiting_provider", "queued", "starting", "provisioning", "installing", "terminating":
 		return "◌ " + status
 	case "terminated", "failed", "cancelled", "timed_out":

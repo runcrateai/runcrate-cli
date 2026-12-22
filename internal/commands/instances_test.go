@@ -1,9 +1,15 @@
 package commands
 
 import (
+	"bytes"
 	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/runcrate/cli/internal/api"
 )
 
 func TestParseGPUFlag(t *testing.T) {
@@ -190,7 +196,7 @@ func TestParseAutoStopFlag(t *testing.T) {
 func resetCreateFlags(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {
-		for _, name := range []string{"name", "gpu", "gpu-count", "type-id"} {
+		for _, name := range []string{"name", "gpu", "gpu-count", "type-id", "auto-stop-action"} {
 			f := instancesCreateCmd.Flags().Lookup(name)
 			f.Value.Set(f.DefValue)
 			f.Changed = false
@@ -232,5 +238,166 @@ func TestBuildInstanceRequestGPUCountBesideTypeID(t *testing.T) {
 				t.Errorf("body %s carries gpu_count", body)
 			}
 		})
+	}
+}
+
+func TestParseAutoStopActionFlag(t *testing.T) {
+	for _, valid := range []struct{ in, want string }{{"", ""}, {"pause", "pause"}, {"PAUSE", "pause"}, {"terminate", "terminate"}} {
+		got, err := parseAutoStopActionFlag(valid.in)
+		if err != nil || got != valid.want {
+			t.Errorf("parseAutoStopActionFlag(%q) = %q, %v; want %q, nil", valid.in, got, err, valid.want)
+		}
+	}
+	if _, err := parseAutoStopActionFlag("hibernate"); err == nil {
+		t.Error("expected error for invalid --auto-stop-action")
+	}
+}
+
+func TestBuildInstanceRequest_AutoStopAction(t *testing.T) {
+	resetCreateFlags(t)
+	instancesCreateCmd.Flags().Set("name", "box")
+	instancesCreateCmd.Flags().Set("gpu", "H100")
+	instancesCreateCmd.Flags().Set("auto-stop-action", "pause")
+
+	req, err := buildInstanceRequest(instancesCreateCmd)
+	if err != nil {
+		t.Fatalf("buildInstanceRequest: %v", err)
+	}
+	if req.AutoStopAction != "pause" {
+		t.Errorf("AutoStopAction = %q, want pause", req.AutoStopAction)
+	}
+}
+
+func TestPauseResumeHelpers(t *testing.T) {
+	if got := statusColor("paused"); got != "◐ paused" {
+		t.Errorf("statusColor(paused) = %q, want ◐ paused", got)
+	}
+	if got := stopReasonText("paused"); got != "Paused on request" {
+		t.Errorf("stopReasonText(paused) = %q", got)
+	}
+	for in, want := range map[string]string{
+		"user":        "Paused on request",
+		"idle":        "Paused when idle",
+		"max_runtime": "Paused at max runtime",
+		"scheduled":   "Paused on schedule",
+	} {
+		if got := pauseReasonText(in); got != want {
+			t.Errorf("pauseReasonText(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := formatWorkspaceBytes(2 * 1024 * 1024 * 1024); got != "2.00 GB" {
+		t.Errorf("formatWorkspaceBytes = %q, want 2.00 GB", got)
+	}
+	if got := formatResumeVolumeLine(api.ResumeVolumeStatus{ID: "vol-1", SizeGB: 0, Status: "deleted"}); got != "vol-1 (deleted)" {
+		t.Errorf("formatResumeVolumeLine(deleted) = %q", got)
+	}
+	alts := decodeResumeOptionsFromDetails([]map[string]any{
+		{"option_id": "opt-a100", "gpu_type": "A100_80G", "gpu_count": 1, "location": "Oslo, Norway", "hourly_rate": 1.43},
+	})
+	if len(alts) != 1 || alts[0].OptionID != "opt-a100" || alts[0].GPUType != "A100_80G" {
+		t.Errorf("decodeResumeOptionsFromDetails = %+v", alts)
+	}
+
+	// Verify both top-level and subcommand pause/resume commands exist cleanly
+	for _, name := range []string{"pause", "resume"} {
+		if _, _, err := rootCmd.Find([]string{name}); err != nil {
+			t.Errorf("root command missing %q: %v", name, err)
+		}
+		if _, _, err := instancesCmd.Find([]string{name}); err != nil {
+			t.Errorf("instances command missing %q: %v", name, err)
+		}
+	}
+}
+
+func TestValidateResumeOptions(t *testing.T) {
+	// Whitespace --option is rejected instead of bypassing preview
+	ws := resumeOptions{optionID: "   ", optionChanged: true}
+	if err := validateResumeOptions(&ws); err == nil {
+		t.Error("expected error for whitespace --option")
+	}
+	// NaN and +Inf are rejected
+	for _, bad := range []float64{0, -1, math.NaN(), math.Inf(1)} {
+		o := resumeOptions{expectedRate: bad, expectedChanged: true}
+		if err := validateResumeOptions(&o); err == nil {
+			t.Errorf("expected error for --expected-rate %v", bad)
+		}
+		m := resumeOptions{maxPrice: bad, maxPriceChanged: true}
+		if err := validateResumeOptions(&m); err == nil {
+			t.Errorf("expected error for --max-price %v", bad)
+		}
+	}
+	ok := resumeOptions{optionID: "  opt-1  ", optionChanged: true, expectedRate: 2.041, expectedChanged: true}
+	if err := validateResumeOptions(&ok); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok.optionID != "opt-1" {
+		t.Errorf("optionID not trimmed: %q", ok.optionID)
+	}
+}
+
+func TestRunPauseAndResumeFlows(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1":
+			w.Write([]byte(`{"data":{"id":"inst-1","name":"train","status":"paused"}}`))
+		case r.Method == "POST" && r.URL.Path == "/api/v1/instances/inst-1/pause":
+			w.Write([]byte(`{"data":{"id":"inst-1","status":"paused","paused_at":"2026-12-22T12:00:00Z","paused_reason":"user","cost_per_hour":0,"workspace_used_bytes":1073741824,"storage":{"id":"vol-1","name":"data","size_gb":100,"backend":"runcrate"}}}`))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+			w.Write([]byte(`{"data":{"instance_id":"inst-1","name":"train","paused_at":"2026-12-22T12:00:00Z","paused_reason":"user","last_hourly_rate":0.2041,"out_of_stock":false,"incomplete":true,"exact_matches":[{"option_id":"opt-1","gpu_type":"RTX 3090","gpu_count":1,"region":"perth-australia-1","location":"Perth, Australia","hourly_rate":0.2041,"deployment_type":"vm","host_tier":"community","capacity_tier":"spot","minimum_billed_minutes":60}],"alternatives":[],"volume":{"id":"vol-1","size_gb":100,"status":"active","attachable":true},"quoted_at":"2026-12-22T12:05:00Z"}}`))
+		case r.Method == "POST" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			if body["option_id"] == "oos" {
+				w.WriteHeader(http.StatusConflict)
+				w.Write([]byte(`{"error":{"code":"OUT_OF_STOCK","message":"1x H100 is out of stock","details":{"alternatives":[{"option_id":"opt-a100","gpu_type":"A100_80G","gpu_count":1,"location":"Oslo, Norway","hourly_rate":1.43,"deployment_type":"vm","host_tier":"datacenter"}]}}}`))
+				return
+			}
+			w.Write([]byte(`{"data":{"id":"inst-2","resumed_from":"inst-1","name":"train","status":"deploying","gpu_type":"RTX 3090","gpu_count":1,"region":"perth-australia-1","location":"Perth, Australia","cost_per_hour":0.2041,"storage_id":"vol-1"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := api.NewClient("rc_live_test", server.URL)
+
+	// Pause human output
+	var buf bytes.Buffer
+	if err := runPauseWithClient(&buf, client, "inst-1", false); err != nil {
+		t.Fatalf("runPauseWithClient: %v", err)
+	}
+	if !strings.Contains(buf.String(), "$0.00/hr") || !strings.Contains(buf.String(), "runcrate resume inst-1") {
+		t.Errorf("unexpected pause output: %s", buf.String())
+	}
+
+	// Resume preview prints exact float rate, tier flags, community/spot/min tags, and incomplete note
+	buf.Reset()
+	if err := runResumeWithClient(&buf, client, "inst-1", resumeOptions{includeCommunity: true, includeSpot: true}); err != nil {
+		t.Fatalf("runResumeWithClient(preview): %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{"--expected-rate 0.2041", "--include-community --include-spot", "community, spot, min 1h", "Some regions did not respond"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("preview output missing %q:\n%s", want, out)
+		}
+	}
+
+	// Resume OUT_OF_STOCK prints cross-GPU alternatives table and returns error
+	buf.Reset()
+	err := runResumeWithClient(&buf, client, "inst-1", resumeOptions{optionID: "oos", optionChanged: true})
+	if err == nil {
+		t.Fatal("expected OUT_OF_STOCK error")
+	}
+	if !strings.Contains(buf.String(), "opt-a100") || !strings.Contains(buf.String(), "--option <option-id>") {
+		t.Errorf("OUT_OF_STOCK output missing alternatives table:\n%s", buf.String())
+	}
+
+	// Resume confirmed prints new instance receipt
+	buf.Reset()
+	if err := runResumeWithClient(&buf, client, "inst-1", resumeOptions{confirm: true}); err != nil {
+		t.Fatalf("runResumeWithClient(confirm): %v", err)
+	}
+	if !strings.Contains(buf.String(), "inst-2") || !strings.Contains(buf.String(), "Resumed from: inst-1") {
+		t.Errorf("unexpected confirm output:\n%s", buf.String())
 	}
 }

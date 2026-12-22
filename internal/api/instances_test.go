@@ -371,9 +371,10 @@ func TestUpdateInstanceAutoStop_SendsOnlyGivenFields(t *testing.T) {
 	client := NewClient("rc_live_test", server.URL)
 
 	maxRuntime := 480
-	inst, err := client.UpdateInstanceAutoStop("inst-1", map[string]*int{
+	inst, err := client.UpdateInstanceAutoStop("inst-1", map[string]any{
 		"max_runtime_minutes":   &maxRuntime,
 		"idle_shutdown_minutes": nil,
+		"auto_stop_action":      "pause",
 	})
 	if err != nil {
 		t.Fatalf("UpdateInstanceAutoStop() error: %v", err)
@@ -387,14 +388,157 @@ func TestUpdateInstanceAutoStop_SendsOnlyGivenFields(t *testing.T) {
 	if got, ok := body["idle_shutdown_minutes"]; !ok || got != nil {
 		t.Errorf("idle_shutdown_minutes sent = %v (present %v), want null", got, ok)
 	}
+	if got := body["auto_stop_action"]; got != "pause" {
+		t.Errorf("auto_stop_action sent = %v, want pause", got)
+	}
 	if inst.AutoStopAt == nil || *inst.AutoStopAt != "2026-10-20T18:00:00.000Z" {
 		t.Errorf("AutoStopAt = %v", inst.AutoStopAt)
 	}
 
-	if _, err := client.UpdateInstanceAutoStop("inst-1", map[string]*int{"idle_shutdown_minutes": &maxRuntime}); err != nil {
+	if _, err := client.UpdateInstanceAutoStop("inst-1", map[string]any{"idle_shutdown_minutes": &maxRuntime}); err != nil {
 		t.Fatalf("UpdateInstanceAutoStop() error: %v", err)
 	}
 	if _, ok := body["max_runtime_minutes"]; ok {
 		t.Error("max_runtime_minutes sent although not given")
+	}
+}
+
+func TestPauseInstance(t *testing.T) {
+	var method, path string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method, path = r.Method, r.URL.Path
+		w.Write([]byte(`{"data":{"id":"inst-1","status":"paused","paused_at":"2026-12-22T12:00:00Z","paused_reason":"user","cost_per_hour":0,"workspace_used_bytes":1073741824,"storage":{"id":"vol-1","name":"data","size_gb":100,"backend":"runcrate"}}}`))
+	}))
+	defer server.Close()
+
+	res, err := NewClient("rc_live_test", server.URL).PauseInstance("inst-1")
+	if err != nil {
+		t.Fatalf("PauseInstance() error: %v", err)
+	}
+	if method != "POST" || path != "/api/v1/instances/inst-1/pause" {
+		t.Errorf("request = %s %s, want POST /api/v1/instances/inst-1/pause", method, path)
+	}
+	if res.Status != "paused" || res.CostPerHour != 0 {
+		t.Errorf("unexpected response: %+v", res)
+	}
+	if res.Storage == nil || res.Storage.ID != "vol-1" || res.Storage.SizeGB != 100 {
+		t.Errorf("unexpected storage: %+v", res.Storage)
+	}
+}
+
+func TestPauseInstance_CapacityOverflow(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		w.Write([]byte(`{"error":{"code":"VOLUME_CAPACITY_EXCEEDED","message":"/workspace exceeds 100 GB volume limit. Your GPU is still running."}}`))
+	}))
+	defer server.Close()
+
+	_, err := NewClient("rc_live_test", server.URL).PauseInstance("inst-1")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	apiErr, ok := err.(*APIError)
+	if !ok {
+		t.Fatalf("expected *APIError, got %T", err)
+	}
+	if apiErr.Status != http.StatusConflict || apiErr.Code != "VOLUME_CAPACITY_EXCEEDED" {
+		t.Errorf("unexpected APIError: %+v", apiErr)
+	}
+}
+
+func TestGetResumeOptions(t *testing.T) {
+	var rawQuery string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawQuery = r.URL.RawQuery
+		w.Write([]byte(`{"data":{"instance_id":"inst-1","name":"train","paused_at":"2026-12-22T12:00:00Z","paused_reason":"user","last_hourly_rate":2.5,"out_of_stock":false,"incomplete":false,"exact_matches":[{"option_id":"opt-h100","gpu_type":"H100","gpu_count":1,"region":"oslo-norway-1","location":"Oslo, Norway","hourly_rate":2.49,"deployment_type":"vm","host_tier":"datacenter"}],"alternatives":[],"volume":{"id":"vol-1","name":"data","size_gb":100,"backend":"runcrate","status":"active","attachable":true},"quoted_at":"2026-12-22T12:05:00Z"}}`))
+	}))
+	defer server.Close()
+
+	quote, err := NewClient("rc_live_test", server.URL).GetResumeOptions("inst-1", true, true)
+	if err != nil {
+		t.Fatalf("GetResumeOptions() error: %v", err)
+	}
+	if rawQuery != "include_community=true&include_spot=true" {
+		t.Errorf("query = %q, want include_community=true&include_spot=true", rawQuery)
+	}
+	if len(quote.ExactMatches) != 1 || quote.ExactMatches[0].OptionID != "opt-h100" {
+		t.Errorf("exact matches = %+v", quote.ExactMatches)
+	}
+	if !quote.Volume.Attachable {
+		t.Error("expected attachable volume")
+	}
+}
+
+func TestResumeInstance_PreviewDecodingAndInstancePauseFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			w.Write([]byte(`{"data":{"id":"inst-1","name":"train","status":"paused","auto_stop_action":"pause","paused_at":"2026-12-22T12:00:00Z","paused_reason":"idle","pause_last_error":{"code":"VOLUME_CAPACITY_EXCEEDED","message":"Workspace too large","at":"2026-12-22T11:55:00Z"},"resumed_to":"inst-2"}}`))
+			return
+		}
+		w.Write([]byte(`{"data":{"preview":true,"instance_id":"inst-1","message":"Pass confirm: true to resume.","exact_matches":[{"option_id":"opt-h100","gpu_type":"H100","gpu_count":1,"location":"Oslo, Norway","hourly_rate":2.49,"deployment_type":"vm","host_tier":"datacenter"}]}}`))
+	}))
+	defer server.Close()
+
+	client := NewClient("rc_live_test", server.URL)
+	inst, err := client.GetInstance("inst-1")
+	if err != nil {
+		t.Fatalf("GetInstance() error: %v", err)
+	}
+	if inst.PauseLastError == nil || inst.PauseLastError.Code != "VOLUME_CAPACITY_EXCEEDED" {
+		t.Errorf("PauseLastError = %+v", inst.PauseLastError)
+	}
+	if inst.ResumedTo == nil || *inst.ResumedTo != "inst-2" {
+		t.Errorf("ResumedTo = %v", inst.ResumedTo)
+	}
+
+	preview, err := client.ResumeInstance("inst-1", ResumeRequest{}, "")
+	if err != nil {
+		t.Fatalf("ResumeInstance(preview) error: %v", err)
+	}
+	if !preview.Preview || len(preview.ExactMatches) != 1 {
+		t.Errorf("unexpected preview response: %+v", preview)
+	}
+}
+
+func TestResumeInstance_IdempotencyAndOutOfStock(t *testing.T) {
+	var gotHeader string
+	var gotBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("Idempotency-Key")
+		json.NewDecoder(r.Body).Decode(&gotBody)
+		if gotBody["option_id"] == "oos-test" {
+			w.WriteHeader(http.StatusConflict)
+			w.Write([]byte(`{"error":{"code":"OUT_OF_STOCK","message":"1x H100 is out of stock","details":{"alternatives":[{"option_id":"opt-a100","gpu_type":"A100_80G","gpu_count":1,"location":"Oslo, Norway","hourly_rate":1.43,"deployment_type":"vm"}]}}}`))
+			return
+		}
+		w.Write([]byte(`{"data":{"id":"inst-2","resumed_from":"inst-1","name":"train","status":"deploying","gpu_type":"H100","gpu_count":1,"region":"oslo-norway-1","location":"Oslo, Norway","cost_per_hour":2.49,"storage_id":"vol-1"}}`))
+	}))
+	defer server.Close()
+
+	client := NewClient("rc_live_test", server.URL)
+	rate := 2.49
+	res, err := client.ResumeInstance("inst-1", ResumeRequest{
+		OptionID:           "opt-h100",
+		ExpectedHourlyRate: &rate,
+		Confirm:            true,
+	}, "resume-key-1")
+	if err != nil {
+		t.Fatalf("ResumeInstance() error: %v", err)
+	}
+	if gotHeader != "resume-key-1" {
+		t.Errorf("Idempotency-Key = %q, want resume-key-1", gotHeader)
+	}
+	if res.ID != "inst-2" || res.ResumedFrom != "inst-1" {
+		t.Errorf("unexpected response: %+v", res)
+	}
+
+	// Out of stock carries cross-GPU alternatives in APIError.Details
+	_, err = client.ResumeInstance("inst-1", ResumeRequest{OptionID: "oos-test", Confirm: true}, "")
+	apiErr, ok := err.(*APIError)
+	if !ok || apiErr.Code != "OUT_OF_STOCK" {
+		t.Fatalf("expected OUT_OF_STOCK APIError, got %v", err)
+	}
+	if apiErr.Details["alternatives"] == nil {
+		t.Error("expected alternatives in OUT_OF_STOCK details")
 	}
 }

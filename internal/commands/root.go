@@ -67,6 +67,8 @@ func printHelp() {
 	fmt.Println("    instances create --name X --gpu A100 [--template Y]")
 	fmt.Println("    instances info <name-or-id>      Details (IP, GPU, cost)")
 	fmt.Println("    instances status <name-or-id>    Live status from provider")
+	fmt.Println("    pause <name-or-id>               Sync /workspace to volume and release GPU ($0/hr)")
+	fmt.Println("    resume <name-or-id> [--yes]      Resume a paused instance on a live GPU")
 	fmt.Println("    instances delete <name-or-id>    Terminate and stop billing")
 	fmt.Println()
 	fmt.Println("  Jobs:                              A command on its own machine, stopped when it ends")
