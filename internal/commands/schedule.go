@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,19 +145,29 @@ func resolveTimezone(name string) (*time.Location, error) {
 
 // Flags that only one kind takes.
 var (
-	instanceOnlyScheduleFlags = []string{"type-id", "idle-stop"}
+	instanceOnlyScheduleFlags = []string{"type-id", "idle-stop", "auto-stop-action"}
 	jobOnlyScheduleFlags      = []string{"image", "env"}
+	launchOnlyScheduleFlags   = []string{
+		"gpu", "gpu-count", "region", "template", "volume",
+		"max-runtime", "type-id", "idle-stop", "auto-stop-action", "image", "env",
+	}
 )
 
-// buildScheduleRequest turns schedule create's flags and the job command after
-// -- into the create body. A command after -- makes it a job schedule, else an
-// instance schedule. notice is a note for stderr (a DST-shifted --at).
+// buildScheduleRequest turns schedule create's flags and optional job command
+// after -- into the create body. A command after -- makes it a job schedule;
+// --kind instance_pause or --kind instance_resume schedules pause/resume on an
+// existing --target instance; otherwise it starts an instance. notice is a note
+// for stderr (a DST-shifted --at).
 func buildScheduleRequest(cmd *cobra.Command, args []string, lookupEnv func(string) (string, bool), now time.Time) (req api.CreateScheduleRequest, notice string, err error) {
 	flags := cmd.Flags()
 	at, _ := flags.GetString("at")
 	cron, _ := flags.GetString("cron")
 	tz, _ := flags.GetString("tz")
 	overlap, _ := flags.GetString("overlap")
+	rawKind, _ := flags.GetString("kind")
+	targetID, _ := flags.GetString("target")
+	maxHourlyUSD, _ := flags.GetFloat64("max-hourly-usd")
+	hasMaxHourly := flags.Changed("max-hourly-usd")
 
 	// When.
 	switch {
@@ -197,18 +208,93 @@ func buildScheduleRequest(cmd *cobra.Command, args []string, lookupEnv func(stri
 	if dash > 0 || (dash < 0 && len(args) > 0) {
 		return req, "", fmt.Errorf("unexpected argument %q: put a job's command after --, e.g. -- python train.py", args[0])
 	}
-	isJob := dash == 0
-	if isJob && len(args) == 0 {
+	hasDashCmd := dash == 0
+	kind := strings.TrimSpace(strings.ToLower(rawKind))
+	if !flags.Changed("kind") {
+		if hasDashCmd {
+			kind = "job"
+		} else {
+			kind = "instance"
+		}
+	}
+	switch kind {
+	case "instance", "job", "instance_pause", "instance_resume":
+	default:
+		return req, "", fmt.Errorf("invalid --kind %q: use instance, job, instance_pause, or instance_resume", rawKind)
+	}
+	if kind == "job" && (!hasDashCmd || len(args) == 0) {
 		return req, "", errors.New("give the job's command after --, e.g. -- python train.py")
 	}
+	if kind != "job" && hasDashCmd {
+		return req, "", fmt.Errorf("a command after -- only applies to job schedules, not --kind %s", kind)
+	}
 
-	maxRuntime, _ := flags.GetString("max-runtime")
-	if strings.TrimSpace(maxRuntime) == "" {
-		return req, "", errors.New("--max-runtime is required for a schedule, so nothing it starts keeps running (and billing) unattended, e.g. --max-runtime 2h (5m to 168h for instances, 1m to 168h for jobs)")
+	validateMaxHourly := func() error {
+		if math.IsNaN(maxHourlyUSD) || math.IsInf(maxHourlyUSD, 0) || maxHourlyUSD <= 0 || maxHourlyUSD > 10000 {
+			return errors.New("--max-hourly-usd must be a positive number up to 10000, e.g. --max-hourly-usd 3.50")
+		}
+		return nil
 	}
 
 	req.Name, _ = flags.GetString("name")
-	if isJob {
+	targetID = strings.TrimSpace(targetID)
+
+	switch kind {
+	case "instance_pause":
+		if targetID == "" {
+			return req, "", errors.New("--target <instance-id> is required for --kind instance_pause")
+		}
+		if hasMaxHourly {
+			return req, "", errors.New("--max-hourly-usd does not apply to --kind instance_pause")
+		}
+		if err := refuseFlags(flags.Changed, append(append([]string{}, launchOnlyScheduleFlags...), "include-community", "include-spot"), "launch or resume schedules"); err != nil {
+			return req, "", err
+		}
+		req.Kind = "instance_pause"
+		req.TargetDeploymentID = targetID
+		req.Spec = map[string]any{}
+		return req, notice, nil
+
+	case "instance_resume":
+		if targetID == "" {
+			return req, "", errors.New("--target <instance-id> is required for --kind instance_resume")
+		}
+		if !hasMaxHourly {
+			return req, "", errors.New("--max-hourly-usd is required for --kind instance_resume so scheduled resume never exceeds your price cap, e.g. --max-hourly-usd 3.50")
+		}
+		if err := validateMaxHourly(); err != nil {
+			return req, "", err
+		}
+		if err := refuseFlags(flags.Changed, launchOnlyScheduleFlags, "launch schedules"); err != nil {
+			return req, "", err
+		}
+		spec := map[string]any{}
+		if flags.Changed("include-community") {
+			v, _ := flags.GetBool("include-community")
+			spec["include_community"] = v
+		}
+		if flags.Changed("include-spot") {
+			v, _ := flags.GetBool("include-spot")
+			spec["include_spot"] = v
+		}
+		capVal := maxHourlyUSD
+		req.Kind = "instance_resume"
+		req.TargetDeploymentID = targetID
+		req.MaxHourlyUSD = &capVal
+		req.Spec = spec
+		return req, notice, nil
+
+	case "job":
+		if flags.Changed("target") {
+			return req, "", errors.New("--target only applies to --kind instance_pause or --kind instance_resume")
+		}
+		if hasMaxHourly {
+			return req, "", errors.New("--max-hourly-usd only applies to --kind instance or --kind instance_resume")
+		}
+		maxRuntime, _ := flags.GetString("max-runtime")
+		if strings.TrimSpace(maxRuntime) == "" {
+			return req, "", errors.New("--max-runtime is required for a schedule, so nothing it starts keeps running (and billing) unattended, e.g. --max-runtime 2h (5m to 168h for instances, 1m to 168h for jobs)")
+		}
 		if err := refuseFlags(flags.Changed, instanceOnlyScheduleFlags, "instance schedules (no command after --)"); err != nil {
 			return req, "", err
 		}
@@ -216,10 +302,29 @@ func buildScheduleRequest(cmd *cobra.Command, args []string, lookupEnv func(stri
 		if err != nil {
 			return req, "", err
 		}
+		if flags.Changed("include-community") {
+			spec.IncludeCommunity, _ = flags.GetBool("include-community")
+		}
+		if flags.Changed("include-spot") {
+			spec.IncludeSpot, _ = flags.GetBool("include-spot")
+		}
 		req.Kind, req.Spec = "job", spec
 		return req, notice, nil
 	}
 
+	// kind == "instance"
+	if flags.Changed("target") {
+		return req, "", errors.New("--target only applies to --kind instance_pause or --kind instance_resume")
+	}
+	if hasMaxHourly {
+		if err := validateMaxHourly(); err != nil {
+			return req, "", err
+		}
+	}
+	maxRuntime, _ := flags.GetString("max-runtime")
+	if strings.TrimSpace(maxRuntime) == "" {
+		return req, "", errors.New("--max-runtime is required for a schedule, so nothing it starts keeps running (and billing) unattended, e.g. --max-runtime 2h (5m to 168h for instances, 1m to 168h for jobs)")
+	}
 	if err := refuseFlags(flags.Changed, jobOnlyScheduleFlags, "job schedules (a command after --)"); err != nil {
 		return req, "", err
 	}
@@ -227,7 +332,20 @@ func buildScheduleRequest(cmd *cobra.Command, args []string, lookupEnv func(stri
 	if err != nil {
 		return req, "", err
 	}
+	if spec.AutoStopAction == "pause" && strings.TrimSpace(spec.StorageID) == "" {
+		return req, "", errors.New("--auto-stop-action pause requires --volume <volume-id> so /workspace can be preserved when paused")
+	}
+	if flags.Changed("include-community") {
+		spec.IncludeCommunity, _ = flags.GetBool("include-community")
+	}
+	if flags.Changed("include-spot") {
+		spec.IncludeSpot, _ = flags.GetBool("include-spot")
+	}
 	req.Kind, req.Spec = "instance", spec
+	if hasMaxHourly {
+		capVal := maxHourlyUSD
+		req.MaxHourlyUSD = &capVal
+	}
 	return req, notice, nil
 }
 
@@ -242,14 +360,15 @@ func refuseFlags(changed func(string) bool, names []string, onlyFor string) erro
 
 func newScheduleCreateCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "create (--at <time> | --cron <expr>) --max-runtime <d> [flags] [-- <command...>]",
-		Short: "Start an instance or a job later, once or on a cron schedule",
-		Long: `Start an instance or a job later: once with --at, or on a recurring --cron.
+		Use:   "create (--at <time> | --cron <expr>) [flags] [-- <command...>]",
+		Short: "Start, pause, or resume an instance, or run a job on a schedule",
+		Long: `Start, pause, or resume an instance, or run a job later: once with --at, or on a recurring --cron.
 
-A command after -- makes it a job (like runcrate run); without one it starts an
-instance (like runcrate instances create, which needs --name). --max-runtime is
-required either way, so nothing a schedule starts keeps running (and billing)
-unattended.
+A command after -- makes it a job (like runcrate run). Use --kind instance_pause
+or --kind instance_resume with --target <instance-id> to schedule auto-pause or
+price-capped auto-resume on an existing volume-attached instance (--max-hourly-usd
+is required for instance_resume). Without a command or --kind, it starts an
+instance (like runcrate instances create, which needs --name and --max-runtime).
 
 --at without an offset is the wall time in --tz, which defaults to this machine's
 timezone, as does the --cron zone. Runs start within about 2 minutes of their time,
@@ -257,10 +376,15 @@ as you, in the current environment. Recurring runs are at least 15 minutes apart
 --overlap skip (the default) skips a run while the previous one is still going.`,
 		Example: `  runcrate schedule create --cron '0 2 * * *' --tz Europe/London --name nightly-train \
     --gpu H100 --volume <volume-id> --max-runtime 2h -- python train.py
-  runcrate schedule create --at '2026-10-21 09:00' --name morning-box --gpu A4000 --max-runtime 8h --idle-stop 30m`,
+  runcrate schedule create --at '2026-10-21 09:00' --name morning-box --gpu A4000 --max-runtime 8h --idle-stop 30m --max-hourly-usd 1.50
+  runcrate schedule create --kind instance_pause --cron '0 19 * * 1-5' --tz America/New_York --target <instance-id>
+  runcrate schedule create --kind instance_resume --cron '0 9 * * 1-5' --tz America/New_York --target <instance-id> --max-hourly-usd 4.50`,
 		RunE: runScheduleCreate,
 	}
 	f := cmd.Flags()
+	f.String("kind", "", "Schedule kind: instance, job, instance_pause, or instance_resume (default: job with -- <cmd>, else instance)")
+	f.String("target", "", "Target instance ID for --kind instance_pause or --kind instance_resume")
+	f.Float64("max-hourly-usd", 0, "Maximum hourly USD rate (required for instance_resume, optional for instance)")
 	f.String("at", "", "Run once at this time, e.g. '2026-10-21 02:00' (in --tz) or '2026-10-21T02:00:00+01:00'")
 	f.String("cron", "", "Run on this 5-field cron in --tz, e.g. '0 2 * * *' (at least 15 minutes apart)")
 	f.String("tz", "", "IANA timezone for --at and --cron, e.g. Europe/London (default this machine's)")
@@ -271,7 +395,10 @@ as you, in the current environment. Recurring runs are at least 15 minutes apart
 	f.String("region", "", "Preferred region")
 	f.String("template", "", "OS template")
 	f.String("volume", "", "Storage volume ID; its files are at /workspace")
-	f.String("max-runtime", "", "Stop what it starts after this long (required): instances 5m to 168h, jobs 1m to 168h, e.g. 2h")
+	f.String("max-runtime", "", "Stop what it starts after this long (required for instance and job): instances 5m to 168h, jobs 1m to 168h, e.g. 2h")
+	f.String("auto-stop-action", "", "Instance schedule only: terminate (default) or pause when max-runtime or idle-stop triggers (pause requires --volume)")
+	f.Bool("include-community", false, "Allow community hosts (instance_resume inherits the paused instance tier when omitted)")
+	f.Bool("include-spot", false, "Allow spot instances (instance_resume inherits the paused instance tier when omitted)")
 	addInstanceOnlyFlags(cmd)
 	addJobOnlyFlags(cmd)
 	return cmd
@@ -350,12 +477,32 @@ func scheduleLastResult(s *api.Schedule) string {
 	switch *s.LastStatus {
 	case "launched":
 		return "launched"
+	case "paused":
+		return "paused"
+	case "resumed":
+		return "resumed"
 	case "failed":
 		return "failed"
 	case "skipped_budget":
 		return "skipped: budget reached"
 	case "skipped_overlap":
 		return "skipped: still running"
+	case "skipped_out_of_stock":
+		if s.Kind == "instance_resume" {
+			return "stayed paused: sold out"
+		}
+		return "skipped: sold out"
+	case "skipped_price_cap":
+		if s.Kind == "instance_resume" {
+			return "stayed paused: above cap"
+		}
+		return "skipped: above cap"
+	case "skipped_already_paused":
+		return "skipped: already paused"
+	case "skipped_already_running":
+		return "skipped: already running"
+	case "target_ended":
+		return "disabled: instance ended"
 	case "no_access":
 		return "no access"
 	case "credential_revoked":
@@ -420,6 +567,12 @@ func printScheduleDetails(w io.Writer, s *api.Schedule, loc *time.Location) {
 	}
 	fmt.Fprintf(w, "  Enabled:      %s\n", yesNo(s.Enabled))
 	fmt.Fprintf(w, "  Next run:     %s\n", formatInstant(s.NextRunAt, loc))
+	if s.TargetDeploymentID != nil && *s.TargetDeploymentID != "" {
+		fmt.Fprintf(w, "  Target:       %s\n", *s.TargetDeploymentID)
+	}
+	if s.MaxHourlyUSD != nil {
+		fmt.Fprintf(w, "  Max hourly:   $%.2f/hr\n", *s.MaxHourlyUSD)
+	}
 	if cmd := specString(s.Spec, "command"); cmd != "" {
 		fmt.Fprintf(w, "  Command:      %s\n", cmd)
 	}
@@ -432,7 +585,9 @@ func printScheduleDetails(w io.Writer, s *api.Schedule, loc *time.Location) {
 	} else if typeID := specString(s.Spec, "instance_type_id"); typeID != "" {
 		fmt.Fprintf(w, "  Type:         %s\n", typeID)
 	}
-	fmt.Fprintf(w, "  Max runtime:  %s\n", formatMinutes(s.MaxRuntimeMinutes))
+	if s.MaxRuntimeMinutes != nil && *s.MaxRuntimeMinutes > 0 {
+		fmt.Fprintf(w, "  Max runtime:  %s\n", formatMinutes(*s.MaxRuntimeMinutes))
+	}
 	if keys, ok := s.Spec["env_keys"].([]any); ok && len(keys) > 0 {
 		names := make([]string, 0, len(keys))
 		for _, k := range keys {
@@ -447,7 +602,7 @@ func printScheduleDetails(w io.Writer, s *api.Schedule, loc *time.Location) {
 var scheduleCmd = &cobra.Command{
 	Use:     "schedule",
 	Aliases: []string{"schedules"},
-	Short:   "Start instances or jobs later, once or on a cron schedule",
+	Short:   "Schedule instance starts, pauses, resumes, or jobs once or on a cron schedule",
 }
 
 var scheduleListCmd = &cobra.Command{
@@ -614,9 +769,29 @@ var scheduleDeleteCmd = &cobra.Command{
 	},
 }
 
+func formatScheduleRunResult(run *api.ScheduleRun) string {
+	switch {
+	case run.Job != nil:
+		return fmt.Sprintf("Started job %s (%s). Follow it with: runcrate jobs logs -f %s", run.Job.Name, run.Job.ID, run.Job.ID)
+	case run.Instance != nil:
+		return fmt.Sprintf("Started instance %s (%s). Track it with: runcrate instances status %s", run.Instance.Name, run.Instance.ID, run.Instance.ID)
+	case run.Paused != nil:
+		return fmt.Sprintf("Paused instance %s (GPU billing is now $0/hr).", run.Paused.ID)
+	case run.Resumed != nil:
+		label := run.Resumed.Name
+		if label == "" {
+			label = run.Resumed.ID
+		}
+		return fmt.Sprintf("Resumed instance %s (%s) at $%.2f/hr. Track it with: runcrate instances status %s",
+			label, run.Resumed.ID, run.Resumed.CostPerHour, run.Resumed.ID)
+	default:
+		return fmt.Sprintf("Ran schedule %s: %s", run.Schedule.Name, scheduleLastResult(&run.Schedule))
+	}
+}
+
 var scheduleRunNowCmd = &cobra.Command{
 	Use:   "run-now <id>",
-	Short: "Start the schedule's instance or job now (its next run stays as it is)",
+	Short: "Run the schedule now (start, pause, or resume; its next run stays as it is)",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		client, err := loadClient()
@@ -633,14 +808,7 @@ var scheduleRunNowCmd = &cobra.Command{
 		if jsonOutput {
 			return printJSON(run)
 		}
-		switch {
-		case run.Job != nil:
-			fmt.Printf("Started job %s (%s). Follow it with: runcrate jobs logs -f %s\n", run.Job.Name, run.Job.ID, run.Job.ID)
-		case run.Instance != nil:
-			fmt.Printf("Started instance %s (%s). Track it with: runcrate instances status %s\n", run.Instance.Name, run.Instance.ID, run.Instance.ID)
-		default:
-			fmt.Printf("Ran schedule %s: %s\n", run.Schedule.Name, scheduleLastResult(&run.Schedule))
-		}
+		fmt.Println(formatScheduleRunResult(run))
 		return nil
 	},
 }
