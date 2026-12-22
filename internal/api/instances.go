@@ -88,6 +88,8 @@ type CreateInstanceRequest struct {
 	MaxRuntimeMinutes   *int   `json:"max_runtime_minutes,omitempty"`
 	IdleShutdownMinutes *int   `json:"idle_shutdown_minutes,omitempty"`
 	AutoStopAction      string `json:"auto_stop_action,omitempty"`
+	IncludeCommunity    bool   `json:"include_community,omitempty"`
+	IncludeSpot         bool   `json:"include_spot,omitempty"`
 }
 
 // PauseStorage summarizes the volume retained when an instance is paused.

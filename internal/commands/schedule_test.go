@@ -362,3 +362,204 @@ func TestConfirm(t *testing.T) {
 		t.Error("confirm with no input should fail so delete asks for --yes")
 	}
 }
+
+func TestBuildScheduleRequestPauseResumeAndPriceCap(t *testing.T) {
+	t.Setenv("TZ", "America/New_York")
+
+	// Scheduled auto-pause: no --max-runtime required, spec is empty object.
+	req, _, err := parseScheduleCreate(t, "--kind", "instance_pause", "--cron", "0 19 * * 1-5",
+		"--target", "dep-1", "--name", "evening-pause")
+	if err != nil {
+		t.Fatalf("instance_pause: %v", err)
+	}
+	wantPause := map[string]any{
+		"kind":                 "instance_pause",
+		"cron":                 "0 19 * * 1-5",
+		"timezone":             "America/New_York",
+		"overlap":              "skip",
+		"name":                 "evening-pause",
+		"target_deployment_id": "dep-1",
+		"spec":                 map[string]any{},
+	}
+	if got := asJSON(t, req); !jsonEqual(got, wantPause) {
+		t.Errorf("instance_pause body = %v\nwant %v", got, wantPause)
+	}
+
+	// Scheduled auto-resume: mandatory --max-hourly-usd, omitted tier flags not sent.
+	req, _, err = parseScheduleCreate(t, "--kind", "instance_resume", "--cron", "0 9 * * 1-5",
+		"--target", "dep-1", "--max-hourly-usd", "4.5")
+	if err != nil {
+		t.Fatalf("instance_resume: %v", err)
+	}
+	wantResume := map[string]any{
+		"kind":                 "instance_resume",
+		"cron":                 "0 9 * * 1-5",
+		"timezone":             "America/New_York",
+		"overlap":              "skip",
+		"target_deployment_id": "dep-1",
+		"max_hourly_usd":       float64(4.5),
+		"spec":                 map[string]any{},
+	}
+	if got := asJSON(t, req); !jsonEqual(got, wantResume) {
+		t.Errorf("instance_resume body = %v\nwant %v", got, wantResume)
+	}
+
+	// Scheduled auto-resume with explicit --include-community / --include-spot forwards them.
+	req, _, err = parseScheduleCreate(t, "--kind", "instance_resume", "--cron", "0 9 * * 1-5",
+		"--target", "dep-1", "--max-hourly-usd", "2.5", "--include-community", "--include-spot")
+	if err != nil {
+		t.Fatalf("instance_resume with tiers: %v", err)
+	}
+	spec := asJSON(t, req)["spec"].(map[string]any)
+	if spec["include_community"] != true || spec["include_spot"] != true {
+		t.Errorf("resume tier spec = %v, want include_community=true include_spot=true", spec)
+	}
+
+	// Scheduled auto-resume with explicit --include-community=false / --include-spot=false forwards false (does not omit).
+	req, _, err = parseScheduleCreate(t, "--kind", "instance_resume", "--cron", "0 9 * * 1-5",
+		"--target", "dep-1", "--max-hourly-usd", "2.5", "--include-community=false", "--include-spot=false")
+	if err != nil {
+		t.Fatalf("instance_resume with false tiers: %v", err)
+	}
+	falseSpec := asJSON(t, req)["spec"].(map[string]any)
+	if v, ok := falseSpec["include_community"]; !ok || v != false {
+		t.Errorf("resume explicit false community = %v (present=%v), want false", v, ok)
+	}
+	if v, ok := falseSpec["include_spot"]; !ok || v != false {
+		t.Errorf("resume explicit false spot = %v (present=%v), want false", v, ok)
+	}
+
+	// Scheduled job with --include-community and --include-spot forwards them.
+	req, _, err = parseScheduleCreate(t, "--cron", "0 2 * * *", "--gpu", "A4000", "--max-runtime", "1h",
+		"--include-community", "--include-spot", "--", "python", "train.py")
+	if err != nil {
+		t.Fatalf("job with tiers: %v", err)
+	}
+	jobSpec := asJSON(t, req)["spec"].(map[string]any)
+	if jobSpec["include_community"] != true || jobSpec["include_spot"] != true {
+		t.Errorf("job tier spec = %v", jobSpec)
+	}
+
+	// Scheduled auto-start with --max-hourly-usd, --auto-stop-action pause, and --include-spot.
+	req, _, err = parseScheduleCreate(t, "--cron", "0 8 * * 1-5", "--name", "office-box",
+		"--gpu", "H100", "--volume", "vol-9", "--max-runtime", "8h", "--auto-stop-action", "pause",
+		"--max-hourly-usd", "3.25", "--include-community", "--include-spot")
+	if err != nil {
+		t.Fatalf("instance with price cap + auto-stop pause: %v", err)
+	}
+	gotStart := asJSON(t, req)
+	if gotStart["max_hourly_usd"] != float64(3.25) {
+		t.Errorf("max_hourly_usd = %v, want 3.25", gotStart["max_hourly_usd"])
+	}
+	startSpec := gotStart["spec"].(map[string]any)
+	if startSpec["auto_stop_action"] != "pause" || startSpec["storage_id"] != "vol-9" || startSpec["include_community"] != true || startSpec["include_spot"] != true {
+		t.Errorf("start spec = %v", startSpec)
+	}
+}
+
+func TestBuildScheduleRequestPauseResumeRefusals(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	tests := []struct {
+		name    string
+		argv    []string
+		wantErr string
+	}{
+		{"pause without target", []string{"--kind", "instance_pause", "--cron", "0 19 * * *"}, "--target"},
+		{"pause with max-hourly-usd", []string{"--kind", "instance_pause", "--cron", "0 19 * * *", "--target", "dep-1", "--max-hourly-usd", "3.5"}, "--max-hourly-usd does not apply"},
+		{"pause with zero max-hourly-usd gives kind error first", []string{"--kind", "instance_pause", "--cron", "0 19 * * *", "--target", "dep-1", "--max-hourly-usd", "0"}, "--max-hourly-usd does not apply"},
+		{"pause with include-community", []string{"--kind", "instance_pause", "--cron", "0 19 * * *", "--target", "dep-1", "--include-community"}, "--include-community only applies"},
+		{"pause with include-spot", []string{"--kind", "instance_pause", "--cron", "0 19 * * *", "--target", "dep-1", "--include-spot"}, "--include-spot only applies"},
+		{"pause with gpu", []string{"--kind", "instance_pause", "--cron", "0 19 * * *", "--target", "dep-1", "--gpu", "H100"}, "--gpu only applies"},
+		{"pause with command", []string{"--kind", "instance_pause", "--cron", "0 19 * * *", "--target", "dep-1", "--", "true"}, "only applies to job"},
+		{"resume without target", []string{"--kind", "instance_resume", "--cron", "0 9 * * *", "--max-hourly-usd", "3.5"}, "--target"},
+		{"resume without max-hourly-usd", []string{"--kind", "instance_resume", "--cron", "0 9 * * *", "--target", "dep-1"}, "--max-hourly-usd is required"},
+		{"resume with zero cap", []string{"--kind", "instance_resume", "--cron", "0 9 * * *", "--target", "dep-1", "--max-hourly-usd", "0"}, "positive number"},
+		{"resume with negative cap", []string{"--kind", "instance_resume", "--cron", "0 9 * * *", "--target", "dep-1", "--max-hourly-usd", "-1"}, "positive number"},
+		{"resume with cap over 10000", []string{"--kind", "instance_resume", "--cron", "0 9 * * *", "--target", "dep-1", "--max-hourly-usd", "10001"}, "positive number up to 10000"},
+		{"resume with max-runtime", []string{"--kind", "instance_resume", "--cron", "0 9 * * *", "--target", "dep-1", "--max-hourly-usd", "3.5", "--max-runtime", "2h"}, "--max-runtime only applies"},
+		{"job with max-hourly-usd", []string{"--cron", "0 2 * * *", "--gpu", "H100", "--max-runtime", "1h", "--max-hourly-usd", "0", "--", "true"}, "--max-hourly-usd only applies"},
+		{"job with target", []string{"--cron", "0 2 * * *", "--gpu", "H100", "--max-runtime", "1h", "--target", "dep-1", "--", "true"}, "--target only applies"},
+		{"job with empty target", []string{"--cron", "0 2 * * *", "--gpu", "H100", "--max-runtime", "1h", "--target", "", "--", "true"}, "--target only applies"},
+		{"job with auto-stop-action", []string{"--cron", "0 2 * * *", "--gpu", "H100", "--max-runtime", "1h", "--auto-stop-action", "pause", "--", "true"}, "--auto-stop-action only applies"},
+		{"job with type-id", []string{"--cron", "0 2 * * *", "--gpu", "H100", "--max-runtime", "1h", "--type-id", "t1", "--", "true"}, "--type-id only applies"},
+		{"instance with target", []string{"--cron", "0 2 * * *", "--name", "box", "--gpu", "H100", "--max-runtime", "1h", "--target", "dep-1"}, "--target only applies"},
+		{"instance with empty target", []string{"--cron", "0 2 * * *", "--name", "box", "--gpu", "H100", "--max-runtime", "1h", "--target", "  "}, "--target only applies"},
+		{"instance with cap over 10000", []string{"--cron", "0 2 * * *", "--name", "box", "--gpu", "H100", "--max-runtime", "1h", "--max-hourly-usd", "20000"}, "positive number up to 10000"},
+		{"instance auto-stop pause without volume", []string{"--cron", "0 2 * * *", "--name", "box", "--gpu", "H100", "--max-runtime", "1h", "--auto-stop-action", "pause"}, "requires --volume"},
+		{"explicit empty kind", []string{"--kind", "", "--cron", "0 2 * * *"}, "invalid --kind"},
+		{"unknown kind", []string{"--kind", "cluster", "--cron", "0 2 * * *"}, "invalid --kind"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := parseScheduleCreate(t, tt.argv...)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("err = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestScheduleRunNowPausedAndResumedOnTheWire(t *testing.T) {
+	fake := &fakeSchedules{}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	client := api.NewClient("rc_live_test", server.URL)
+
+	fake.reply = `{"data":{"schedule":{"id":"sch-p","name":"evening-pause","kind":"instance_pause","spec":{},"max_runtime_minutes":null,"target_deployment_id":"dep-1","timezone":"UTC","overlap":"skip","enabled":true,"last_status":"paused"},"paused":{"id":"dep-1","status":"paused","paused_at":"2026-12-22T19:00:00Z","paused_reason":"scheduled","cost_per_hour":0,"workspace_used_bytes":1024,"storage":{"id":"vol-1","name":"work","size_gb":50,"backend":"runcrate"}}}}`
+	run, err := client.RunScheduleNow("sch-p")
+	if err != nil {
+		t.Fatalf("run-now pause: %v", err)
+	}
+	if run.Paused == nil || run.Paused.ID != "dep-1" || run.Paused.CostPerHour != 0 || run.Schedule.MaxRuntimeMinutes != nil {
+		t.Errorf("run-now pause = %+v", run)
+	}
+	if msg := formatScheduleRunResult(run); !strings.Contains(msg, "Paused instance dep-1") || !strings.Contains(msg, "$0/hr") {
+		t.Errorf("paused stdout = %q", msg)
+	}
+
+	fake.reply = `{"data":{"schedule":{"id":"sch-r","name":"morning-resume","kind":"instance_resume","spec":{},"max_runtime_minutes":null,"target_deployment_id":"dep-2","max_hourly_usd":4.5,"timezone":"UTC","overlap":"skip","enabled":true,"last_status":"resumed"},"resumed":{"id":"dep-2","resumed_from":"dep-1","name":"dev-box","status":"deploying","gpu_type":"H100","gpu_count":1,"region":"us-east-1","location":"US East","cost_per_hour":2.49,"storage_id":"vol-1"}}}`
+	run, err = client.RunScheduleNow("sch-r")
+	if err != nil {
+		t.Fatalf("run-now resume: %v", err)
+	}
+	if run.Resumed == nil || run.Resumed.ID != "dep-2" || run.Resumed.ResumedFrom != "dep-1" || run.Resumed.CostPerHour != 2.49 {
+		t.Errorf("run-now resume = %+v", run)
+	}
+	if msg := formatScheduleRunResult(run); !strings.Contains(msg, "Resumed instance dev-box (dep-2) at $2.49/hr") {
+		t.Errorf("resumed stdout = %q", msg)
+	}
+
+	// Status display & details rendering for pause/resume schedules.
+	cap45 := 4.5
+	details := &bytes.Buffer{}
+	printScheduleDetails(details, &api.Schedule{
+		ID: "sch-r", Kind: "instance_resume", Cron: strp("0 9 * * 1-5"), Timezone: "UTC", Overlap: "skip",
+		Enabled: true, TargetDeploymentID: strp("dep-2"), MaxHourlyUSD: &cap45,
+	}, time.UTC)
+	if !strings.Contains(details.String(), "Target:       dep-2") || !strings.Contains(details.String(), "Max hourly:   $4.50/hr") || strings.Contains(details.String(), "Max runtime:") {
+		t.Errorf("details =\n%s", details.String())
+	}
+
+	for status, want := range map[string]string{
+		"paused":                  "paused",
+		"resumed":                 "resumed",
+		"skipped_out_of_stock":    "stayed paused: sold out",
+		"skipped_price_cap":       "stayed paused: above cap",
+		"skipped_already_paused":  "skipped: already paused",
+		"skipped_already_running": "skipped: already running",
+		"target_ended":            "disabled: instance ended",
+	} {
+		got := scheduleLastResult(&api.Schedule{Kind: "instance_resume", LastStatus: strp(status)})
+		if got != want {
+			t.Errorf("status %q -> %q, want %q", status, got, want)
+		}
+	}
+	for _, kind := range []string{"instance", "job", ""} {
+		if got := scheduleLastResult(&api.Schedule{Kind: kind, LastStatus: strp("skipped_price_cap")}); got != "skipped: above cap" {
+			t.Errorf("kind=%q skipped_price_cap -> %q, want skipped: above cap", kind, got)
+		}
+		if got := scheduleLastResult(&api.Schedule{Kind: kind, LastStatus: strp("skipped_out_of_stock")}); got != "skipped: sold out" {
+			t.Errorf("kind=%q skipped_out_of_stock -> %q, want skipped: sold out", kind, got)
+		}
+	}
+}

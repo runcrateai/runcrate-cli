@@ -223,6 +223,8 @@ type CreateJobRequest struct {
 	WebhookEvents       []string            `json:"webhook_events,omitempty"`
 	Code                *JobCode            `json:"code,omitempty"`
 	ImageRegistryAuth   *ImageRegistryAuth  `json:"image_registry_auth,omitempty"`
+	IncludeCommunity    bool                `json:"include_community,omitempty"`
+	IncludeSpot         bool                `json:"include_spot,omitempty"`
 	AllowCPUContainer   bool                `json:"allow_cpu_container,omitempty"`
 }
 

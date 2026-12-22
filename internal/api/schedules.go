@@ -9,26 +9,30 @@ import (
 	"net/url"
 )
 
-// Schedule starts an instance or a job later: once at RunAt, or on a 5-field
-// Cron in Timezone.
+// Schedule starts, pauses, or resumes an instance, or starts a job later: once
+// at RunAt, or on a 5-field Cron in Timezone.
 type Schedule struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
-	Kind          string `json:"kind"` // "instance" or "job"
+	Kind          string `json:"kind"` // "instance", "job", "instance_pause", or "instance_resume"
 	EnvironmentID string `json:"environment_id"`
 	CreatedBy     string `json:"created_by"`
 	// Spec is the create body of the kind. Env values are never returned, only
 	// their names under env_keys.
-	Spec              map[string]any `json:"spec"`
-	MaxRuntimeMinutes int            `json:"max_runtime_minutes"`
-	RunAt             *string        `json:"run_at"`
-	Cron              *string        `json:"cron"`
-	Timezone          string         `json:"timezone"`
-	Overlap           string         `json:"overlap"`
-	Enabled           bool           `json:"enabled"`
-	NextRunAt         *string        `json:"next_run_at"`
-	LastRunAt         *string        `json:"last_run_at"`
-	// LastStatus is launched, failed, skipped_budget, skipped_overlap,
+	Spec               map[string]any `json:"spec"`
+	MaxRuntimeMinutes  *int           `json:"max_runtime_minutes"`
+	TargetDeploymentID *string        `json:"target_deployment_id,omitempty"`
+	MaxHourlyUSD       *float64       `json:"max_hourly_usd,omitempty"`
+	RunAt              *string        `json:"run_at"`
+	Cron               *string        `json:"cron"`
+	Timezone           string         `json:"timezone"`
+	Overlap            string         `json:"overlap"`
+	Enabled            bool           `json:"enabled"`
+	NextRunAt          *string        `json:"next_run_at"`
+	LastRunAt          *string        `json:"last_run_at"`
+	// LastStatus is launched, paused, resumed, failed, skipped_budget,
+	// skipped_overlap, skipped_out_of_stock, skipped_price_cap,
+	// skipped_already_paused, skipped_already_running, target_ended,
 	// no_access or credential_revoked.
 	LastStatus *string `json:"last_status"`
 	LastError  *string `json:"last_error"`
@@ -43,16 +47,19 @@ type Schedule struct {
 	UpdatedAt       string  `json:"updated_at"`
 }
 
-// CreateScheduleRequest is the body of POST /api/v1/schedules. Spec is a
-// CreateInstanceRequest or a CreateJobRequest; set exactly one of RunAt and Cron.
+// CreateScheduleRequest is the body of POST /api/v1/schedules. Set exactly one
+// of RunAt and Cron. For instance_pause and instance_resume, set
+// TargetDeploymentID (and MaxHourlyUSD for instance_resume).
 type CreateScheduleRequest struct {
-	Kind     string `json:"kind"`
-	Spec     any    `json:"spec"`
-	RunAt    string `json:"run_at,omitempty"`
-	Cron     string `json:"cron,omitempty"`
-	Timezone string `json:"timezone,omitempty"`
-	Overlap  string `json:"overlap,omitempty"`
-	Name     string `json:"name,omitempty"`
+	Kind               string   `json:"kind"`
+	Spec               any      `json:"spec"`
+	RunAt              string   `json:"run_at,omitempty"`
+	Cron               string   `json:"cron,omitempty"`
+	Timezone           string   `json:"timezone,omitempty"`
+	Overlap            string   `json:"overlap,omitempty"`
+	Name               string   `json:"name,omitempty"`
+	TargetDeploymentID string   `json:"target_deployment_id,omitempty"`
+	MaxHourlyUSD       *float64 `json:"max_hourly_usd,omitempty"`
 }
 
 // UpdateScheduleRequest is the body of PATCH /api/v1/schedules/{id}. Nil
@@ -61,11 +68,14 @@ type UpdateScheduleRequest struct {
 	Enabled *bool `json:"enabled,omitempty"`
 }
 
-// ScheduleRun is what run-now started: Instance or Job, by the schedule's kind.
+// ScheduleRun is what run-now did: Instance, Job, Paused, or Resumed, by the
+// schedule's kind.
 type ScheduleRun struct {
-	Schedule Schedule  `json:"schedule"`
-	Instance *Instance `json:"instance,omitempty"`
-	Job      *Job      `json:"job,omitempty"`
+	Schedule Schedule        `json:"schedule"`
+	Instance *Instance       `json:"instance,omitempty"`
+	Job      *Job            `json:"job,omitempty"`
+	Paused   *PauseResponse  `json:"paused,omitempty"`
+	Resumed  *ResumeResponse `json:"resumed,omitempty"`
 }
 
 // DeletedSchedule is the response of DELETE /api/v1/schedules/{id}.
@@ -103,8 +113,8 @@ func (c *Client) DeleteSchedule(id string) (*DeletedSchedule, error) {
 	return callJSON[DeletedSchedule](c, "DELETE", schedulePath(id), nil)
 }
 
-// RunScheduleNow launches the schedule's instance or job immediately, whether
-// it is enabled or not, without moving its next run.
+// RunScheduleNow runs the schedule immediately (launch, pause, or resume),
+// whether it is enabled or not, without moving its next run.
 func (c *Client) RunScheduleNow(id string) (*ScheduleRun, error) {
 	return callJSON[ScheduleRun](c, "POST", schedulePath(id)+"/run-now", nil)
 }

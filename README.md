@@ -102,22 +102,29 @@ runcrate jobs group cancel <group-id> [--yes]   # asks first: it stops every liv
 
 ## Schedules
 
-A schedule starts an instance or a job later: once with `--at`, or on a recurring
-5-field `--cron`. A command after `--` makes it a job (the `runcrate run` flags from
-`--gpu` to `--region`; retries, groups, tags and code are for `runcrate run` only);
-without one it starts an instance (same flags as `runcrate instances create`, so
-`--name` is required). `--max-runtime` is required for both, so nothing a schedule
-starts keeps running unattended.
+A schedule starts, pauses, or resumes an instance, or runs a job later: once with
+`--at`, or on a recurring 5-field `--cron`. A command after `--` makes it a job
+(the `runcrate run` flags from `--gpu` to `--region`; retries, groups, tags and
+code are for `runcrate run` only). Use `--kind instance_pause` or
+`--kind instance_resume` with `--target <instance-id>` to pause or resume an
+existing volume-attached instance on a schedule (`--max-hourly-usd` is required
+for `instance_resume`). Without a command or `--kind`, it starts an instance
+(same flags as `runcrate instances create`, so `--name` and `--max-runtime` are
+required, with optional `--max-hourly-usd` and `--auto-stop-action`).
 
 ```bash
 runcrate schedule create --cron '0 2 * * *' --tz Europe/London --name nightly-train \
   --gpu H100 --volume <volume-id> --max-runtime 2h -- python train.py
 runcrate schedule create --at '2026-10-21 09:00' --name morning-box \
-  --gpu A4000 --max-runtime 8h --idle-stop 30m
+  --gpu A4000 --max-runtime 8h --idle-stop 30m --max-hourly-usd 1.50
+runcrate schedule create --kind instance_pause --cron '0 19 * * 1-5' --tz America/New_York \
+  --target <instance-id>
+runcrate schedule create --kind instance_resume --cron '0 9 * * 1-5' --tz America/New_York \
+  --target <instance-id> --max-hourly-usd 4.50
 runcrate schedule list [-q] [--json]   # when, next run (your local time), last result
 runcrate schedule get <id>             # details, last run, last error
 runcrate schedule pause <id>           # resume <id> turns it back on
-runcrate schedule run-now <id>         # start it now; the next run stays as it is
+runcrate schedule run-now <id>         # run it now; the next run stays as it is
 runcrate schedule delete <id> [--yes]  # what it already started keeps running
 ```
 
