@@ -1,8 +1,12 @@
 package commands
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -81,6 +85,8 @@ func stopReasonText(reason string) string {
 	switch reason {
 	case "user":
 		return "Stopped on request"
+	case "paused":
+		return "Paused on request"
 	case "max_runtime":
 		return "Reached its max runtime"
 	case "idle":
@@ -96,6 +102,45 @@ func stopReasonText(reason string) string {
 	default:
 		return reason
 	}
+}
+
+// pauseReasonText maps the API paused_reason to plain words.
+func pauseReasonText(reason string) string {
+	switch reason {
+	case "user":
+		return "Paused on request"
+	case "idle":
+		return "Paused when idle"
+	case "max_runtime":
+		return "Paused at max runtime"
+	case "scheduled":
+		return "Paused on schedule"
+	default:
+		return reason
+	}
+}
+
+func parseAutoStopActionFlag(value string) (string, error) {
+	if value == "" {
+		return "", nil
+	}
+	v := strings.ToLower(strings.TrimSpace(value))
+	if v != "pause" && v != "terminate" {
+		return "", fmt.Errorf("--auto-stop-action must be \"pause\" or \"terminate\", got %q", value)
+	}
+	return v, nil
+}
+
+func formatWorkspaceBytes(b int64) string {
+	const gib = 1024.0 * 1024.0 * 1024.0
+	const mib = 1024.0 * 1024.0
+	if b >= 1024*1024*1024 {
+		return fmt.Sprintf("%.2f GB", float64(b)/gib)
+	}
+	if b >= 1024*1024 {
+		return fmt.Sprintf("%.1f MB", float64(b)/mib)
+	}
+	return fmt.Sprintf("%d B", b)
 }
 
 // parseGPUFlag parses the --gpu flag value which may contain a colon-separated
@@ -287,6 +332,16 @@ func buildInstanceRequest(cmd *cobra.Command) (api.CreateInstanceRequest, error)
 		return req, fmt.Errorf("provide --gpu for auto-deploy or --type-id from 'runcrate instances types'")
 	}
 
+	var autoStopAction string
+	if cmd.Flags().Lookup("auto-stop-action") != nil {
+		rawAction, _ := cmd.Flags().GetString("auto-stop-action")
+		parsedAction, err := parseAutoStopActionFlag(rawAction)
+		if err != nil {
+			return req, err
+		}
+		autoStopAction = parsedAction
+	}
+
 	return api.CreateInstanceRequest{
 		Name:                name,
 		GPUType:             gpuType,
@@ -296,6 +351,7 @@ func buildInstanceRequest(cmd *cobra.Command) (api.CreateInstanceRequest, error)
 		InstanceTypeID:      typeID,
 		MaxRuntimeMinutes:   maxRuntime,
 		IdleShutdownMinutes: idleStop,
+		AutoStopAction:      autoStopAction,
 		StorageID:           volumeID,
 	}, nil
 }
@@ -306,8 +362,9 @@ var instancesCreateCmd = &cobra.Command{
 	Long: `Create and deploy a new instance.
 
 For unattended or agent-run work, set --max-runtime and --idle-stop so the instance
-does not keep billing after the job ends. Auto stop terminates the instance, so keep
-anything you need on a storage volume.`,
+does not keep billing after the job ends. Attach a storage volume with --volume
+and pass --auto-stop-action pause to pause automatically ($0/hr compute) instead
+of terminating.`,
 	Example: "  runcrate instances create --name train --gpu H100 --max-runtime 4h --idle-stop 30m",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		req, err := buildInstanceRequest(cmd)
@@ -352,6 +409,9 @@ anything you need on a storage volume.`,
 		fmt.Printf("  Cost:        $%.2f/hr\n", instance.CostPerHour)
 		fmt.Printf("  Max runtime: %s\n", formatOptionalMinutes(instance.MaxRuntimeMinutes))
 		fmt.Printf("  Idle stop:   %s\n", formatOptionalMinutes(instance.IdleShutdownMinutes))
+		if instance.AutoStopAction != "" {
+			fmt.Printf("  On auto-stop: %s\n", instance.AutoStopAction)
+		}
 		if volumeID != "" {
 			fmt.Printf("  Volume:      %s, at /workspace\n", volumeID)
 		}
@@ -409,10 +469,28 @@ var instancesInfoCmd = &cobra.Command{
 		fmt.Printf("  Cost:         $%.2f/hr\n", instance.CostPerHour)
 		fmt.Printf("  Max runtime:  %s\n", formatOptionalMinutes(instance.MaxRuntimeMinutes))
 		fmt.Printf("  Idle stop:    %s\n", formatOptionalMinutes(instance.IdleShutdownMinutes))
+		if instance.AutoStopAction != "" {
+			fmt.Printf("  On auto-stop: %s\n", instance.AutoStopAction)
+		}
 		if instance.AutoStopAt != nil {
 			fmt.Printf("  Auto stop at: %s\n", *instance.AutoStopAt)
 		}
-		if instance.StopReason != nil {
+		if instance.PausedAt != nil {
+			fmt.Printf("  Paused at:    %s\n", *instance.PausedAt)
+		}
+		if instance.PausedReason != nil {
+			fmt.Printf("  Pause reason: %s\n", pauseReasonText(*instance.PausedReason))
+		}
+		if instance.PauseLastError != nil && instance.PauseLastError.Message != "" {
+			fmt.Printf("  Pause error:  %s\n", instance.PauseLastError.Message)
+		}
+		if instance.StorageID != nil && *instance.StorageID != "" {
+			fmt.Printf("  Volume:       %s\n", *instance.StorageID)
+		}
+		if instance.ResumedFrom != nil && *instance.ResumedFrom != "" {
+			fmt.Printf("  Resumed from: %s\n", *instance.ResumedFrom)
+		}
+		if instance.StopReason != nil && !strings.EqualFold(instance.Status, "paused") {
 			fmt.Printf("  Stop reason:  %s\n", stopReasonText(*instance.StopReason))
 		}
 		if instance.DeployedAt != "" {
@@ -429,18 +507,18 @@ var instancesInfoCmd = &cobra.Command{
 var instancesAutoStopCmd = &cobra.Command{
 	Use:   "auto-stop <name-or-id>",
 	Short: "Change when a running instance stops on its own",
-	Long: `Change the max runtime or idle stop of a starting or running instance.
+	Long: `Change the max runtime, idle stop, or auto-stop action of a starting or running instance.
 
 Max runtime counts from when the instance started running, so give the total, not
 extra time. A change never stops the instance sooner than 2 minutes from now. Use
-off to turn a limit off; a flag you leave out keeps its value. Either limit
-terminates the instance.`,
+off to turn a limit off; a flag you leave out keeps its value. Use
+--auto-stop-action pause (with an attached volume) to pause instead of terminating.`,
 	Example: `  runcrate instances auto-stop training-run --max-runtime 8h
-  runcrate instances auto-stop notebook --idle-stop 30m
+  runcrate instances auto-stop notebook --idle-stop 30m --auto-stop-action pause
   runcrate instances auto-stop job --max-runtime off --idle-stop off`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		fields := map[string]*int{}
+		fields := map[string]any{}
 		if cmd.Flags().Changed("max-runtime") {
 			raw, _ := cmd.Flags().GetString("max-runtime")
 			v, err := parseAutoStopFlag("max-runtime", raw, maxRuntimeMaxMinutes)
@@ -457,8 +535,19 @@ terminates the instance.`,
 			}
 			fields["idle_shutdown_minutes"] = v
 		}
+		if cmd.Flags().Changed("auto-stop-action") {
+			raw, _ := cmd.Flags().GetString("auto-stop-action")
+			action, err := parseAutoStopActionFlag(raw)
+			if err != nil {
+				return err
+			}
+			if action == "" {
+				return fmt.Errorf("--auto-stop-action must be \"pause\" or \"terminate\"")
+			}
+			fields["auto_stop_action"] = action
+		}
 		if len(fields) == 0 {
-			return fmt.Errorf("pass --max-runtime, --idle-stop or both (off turns one off)")
+			return fmt.Errorf("pass --max-runtime, --idle-stop, --auto-stop-action, or a combination")
 		}
 
 		client, err := loadClient()
@@ -481,12 +570,361 @@ terminates the instance.`,
 		fmt.Printf("  Name:         %s\n", instance.Name)
 		fmt.Printf("  Max runtime:  %s\n", formatOptionalMinutes(instance.MaxRuntimeMinutes))
 		fmt.Printf("  Idle stop:    %s\n", formatOptionalMinutes(instance.IdleShutdownMinutes))
+		if instance.AutoStopAction != "" {
+			fmt.Printf("  On auto-stop: %s\n", instance.AutoStopAction)
+		}
 		if instance.AutoStopAt != nil {
 			fmt.Printf("  Auto stop at: %s\n", *instance.AutoStopAt)
 		}
 		fmt.Println()
 		return nil
 	},
+}
+
+// ── pause ───────────────────────────────────────────────────────────────────
+
+func newPauseCmd() *cobra.Command {
+	var localJSON bool
+	cmd := &cobra.Command{
+		Use:   "pause <name-or-id>",
+		Short: "Sync /workspace to volume and release the GPU ($0/hr compute)",
+		Long: `Pause a running on-demand instance with an attached volume.
+
+Verifies /workspace fits inside the attached volume and flushes all files to
+persistent storage before releasing the underlying GPU ($0/hr compute while
+paused; only volume storage continues). If /workspace exceeds the volume limit
+or final sync cannot complete, pause aborts safely and leaves the GPU running.`,
+		Example: "  runcrate pause train-box\n  runcrate instances pause train-box --json",
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cmd.SilenceUsage = true
+			client, err := loadClient()
+			if err != nil {
+				return err
+			}
+			return runPauseWithClient(os.Stdout, client, args[0], jsonOutput || localJSON)
+		},
+	}
+	cmd.Flags().BoolVar(&localJSON, "json", false, "Output as JSON")
+	return cmd
+}
+
+func runPauseWithClient(out io.Writer, client *api.Client, ref string, asJSON bool) error {
+	id, err := resolveInstanceID(client, ref)
+	if err != nil {
+		return err
+	}
+	if !asJSON {
+		fmt.Fprintf(out, "Syncing /workspace and pausing %s...\n", ref)
+	}
+	res, err := client.PauseInstance(id)
+	if err != nil {
+		return fmt.Errorf("pausing instance: %w", err)
+	}
+	if asJSON {
+		return printJSONTo(out, res)
+	}
+	fmt.Fprintln(out)
+	fmt.Fprintf(out, "  Instance paused: %s\n", ref)
+	fmt.Fprintf(out, "  ID:          %s\n", res.ID)
+	fmt.Fprintf(out, "  Status:      %s\n", statusColor(res.Status))
+	fmt.Fprintf(out, "  Compute:     $0.00/hr\n")
+	if res.WorkspaceUsedBytes != nil {
+		fmt.Fprintf(out, "  Synced data: %s\n", formatWorkspaceBytes(*res.WorkspaceUsedBytes))
+	}
+	if res.Storage != nil {
+		fmt.Fprintf(out, "  Volume:      %s (%d GB, retained)\n", res.Storage.ID, res.Storage.SizeGB)
+	}
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, "  Resume anytime across any available region or GPU with:")
+	fmt.Fprintf(out, "    runcrate resume %s\n", ref)
+	fmt.Fprintln(out)
+	return nil
+}
+
+// ── resume ──────────────────────────────────────────────────────────────────
+
+func printResumeOptionsTableTo(out io.Writer, label string, opts []api.ResumeOption) {
+	if len(opts) == 0 {
+		return
+	}
+	fmt.Fprintf(out, "  %s:\n", label)
+	w := newTableTo(out)
+	fmt.Fprintf(w, "  OPTION ID\tGPU\tLOCATION\tTYPE\t$/HR\n")
+	for _, o := range opts {
+		gpu := fmt.Sprintf("%dx %s", o.GPUCount, o.GPUType)
+		kind := o.DeploymentType
+		var tags []string
+		if o.HostTier == "community" {
+			tags = append(tags, "community")
+		}
+		if o.CapacityTier == "spot" {
+			tags = append(tags, "spot")
+		}
+		if o.MinimumBilledMinutes != nil && *o.MinimumBilledMinutes > 0 {
+			tags = append(tags, fmt.Sprintf("min %s", formatMinutes(*o.MinimumBilledMinutes)))
+		}
+		if len(tags) > 0 {
+			kind += " (" + strings.Join(tags, ", ") + ")"
+		}
+		fmt.Fprintf(w, "  %s\t%s\t%s\t%s\t$%.2f\n", o.OptionID, gpu, o.Location, kind, o.HourlyRate)
+	}
+	_ = w.Flush()
+	fmt.Fprintln(out)
+}
+
+func decodeResumeOptionsFromDetails(raw any) []api.ResumeOption {
+	if raw == nil {
+		return nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var opts []api.ResumeOption
+	if err := json.Unmarshal(b, &opts); err != nil {
+		return nil
+	}
+	return opts
+}
+
+type resumeOptions struct {
+	optionID           string
+	optionChanged      bool
+	expectedRate       float64
+	expectedChanged    bool
+	maxPrice           float64
+	maxPriceChanged    bool
+	confirm            bool
+	includeCommunity   bool
+	includeSpot        bool
+	idempotencyKey     string
+	asJSON             bool
+}
+
+func validateResumeOptions(o *resumeOptions) error {
+	o.optionID = strings.TrimSpace(o.optionID)
+	if o.optionChanged && o.optionID == "" {
+		return fmt.Errorf("--option requires a non-empty option ID")
+	}
+	if o.expectedChanged && (math.IsNaN(o.expectedRate) || math.IsInf(o.expectedRate, 0) || o.expectedRate <= 0) {
+		return fmt.Errorf("--expected-rate must be a positive number")
+	}
+	if o.maxPriceChanged && (math.IsNaN(o.maxPrice) || math.IsInf(o.maxPrice, 0) || o.maxPrice <= 0) {
+		return fmt.Errorf("--max-price must be a positive number")
+	}
+	return nil
+}
+
+func resumeTierFlags(includeCommunity, includeSpot bool) string {
+	var parts []string
+	if includeCommunity {
+		parts = append(parts, "--include-community")
+	}
+	if includeSpot {
+		parts = append(parts, "--include-spot")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " " + strings.Join(parts, " ")
+}
+
+func formatResumeVolumeLine(v api.ResumeVolumeStatus) string {
+	var parts []string
+	if v.SizeGB > 0 {
+		parts = append(parts, fmt.Sprintf("%d GB", v.SizeGB))
+	}
+	if v.Status != "" {
+		parts = append(parts, v.Status)
+	}
+	if len(parts) == 0 {
+		return v.ID
+	}
+	return fmt.Sprintf("%s (%s)", v.ID, strings.Join(parts, ", "))
+}
+
+func runResumeWithClient(out io.Writer, client *api.Client, ref string, opts resumeOptions) error {
+	id, err := resolveInstanceID(client, ref)
+	if err != nil {
+		return err
+	}
+
+	tierFlags := resumeTierFlags(opts.includeCommunity, opts.includeSpot)
+
+	// Preview-first when neither --option nor --yes is passed.
+	if opts.optionID == "" && !opts.confirm {
+		quote, err := client.GetResumeOptions(id, opts.includeCommunity, opts.includeSpot)
+		if err != nil {
+			return fmt.Errorf("checking resume options: %w", err)
+		}
+		if opts.asJSON {
+			return printJSONTo(out, quote)
+		}
+		fmt.Fprintln(out)
+		fmt.Fprintf(out, "  Paused instance: %s (%s)\n", quote.Name, quote.InstanceID)
+		if quote.Volume.ID != "" {
+			fmt.Fprintf(out, "  Volume:          %s\n", formatResumeVolumeLine(quote.Volume))
+		}
+		if !quote.Volume.Attachable && quote.Volume.Error != "" {
+			fmt.Fprintf(out, "  Volume blocked:  %s\n", quote.Volume.Error)
+		}
+		if quote.Incomplete {
+			fmt.Fprintln(out, "  Note:            Some regions did not respond in time; more options may appear on retry.")
+		}
+		fmt.Fprintln(out)
+		if quote.OutOfStock {
+			fmt.Fprintln(out, "  Exact GPU is currently out of stock. Pick an alternative below or stay paused at $0/hr:")
+			fmt.Fprintln(out)
+		} else {
+			printResumeOptionsTableTo(out, "Exact GPU matches", quote.ExactMatches)
+		}
+		printResumeOptionsTableTo(out, "Cross-GPU alternatives", quote.Alternatives)
+		if len(quote.ExactMatches) > 0 {
+			top := quote.ExactMatches[0]
+			exactFlags := resumeTierFlags(opts.includeCommunity || top.HostTier == "community", opts.includeSpot || top.CapacityTier == "spot")
+			rateStr := strconv.FormatFloat(top.HourlyRate, 'f', -1, 64)
+			fmt.Fprintf(out, "  Resume on cheapest exact match ($%.2f/hr in %s):\n", top.HourlyRate, top.Location)
+			fmt.Fprintf(out, "    runcrate resume %s --yes --expected-rate %s%s\n", ref, rateStr, exactFlags)
+		} else if len(quote.Alternatives) > 0 {
+			fmt.Fprintln(out, "  Resume on an alternative GPU:")
+			fmt.Fprintf(out, "    runcrate resume %s --option <option-id>%s\n", ref, tierFlags)
+		} else {
+			fmt.Fprintln(out, "  No compatible GPUs available right now. Your instance remains paused at $0/hr.")
+		}
+		fmt.Fprintln(out)
+		return nil
+	}
+
+	req := api.ResumeRequest{
+		OptionID:         opts.optionID,
+		Confirm:          opts.confirm || opts.optionID != "",
+		IncludeCommunity: opts.includeCommunity,
+		IncludeSpot:      opts.includeSpot,
+	}
+	if opts.expectedChanged {
+		v := opts.expectedRate
+		req.ExpectedHourlyRate = &v
+	}
+	if opts.maxPriceChanged {
+		v := opts.maxPrice
+		req.MaxHourlyRate = &v
+	}
+
+	res, err := client.ResumeInstance(id, req, opts.idempotencyKey)
+	if err != nil {
+		if api.IsBudgetReached(err) {
+			return errors.New(budgetReachedMessage)
+		}
+		var apiErr *api.APIError
+		if !opts.asJSON && errors.As(err, &apiErr) {
+			code := strings.ToUpper(apiErr.Code)
+			if code == "OUT_OF_STOCK" || code == "OPTION_UNAVAILABLE" || code == "PRICE_CHANGED" {
+				exacts := decodeResumeOptionsFromDetails(apiErr.Details["exact_matches"])
+				alts := decodeResumeOptionsFromDetails(apiErr.Details["alternatives"])
+				if len(exacts) > 0 || len(alts) > 0 {
+					fmt.Fprintln(out)
+					fmt.Fprintf(out, "  %s\n\n", apiErr.Message)
+					printResumeOptionsTableTo(out, "Live exact GPU matches", exacts)
+					printResumeOptionsTableTo(out, "Available cross-GPU alternatives", alts)
+					fmt.Fprintf(out, "  To resume on one of these options, run:\n    runcrate resume %s --option <option-id>%s\n\n", ref, tierFlags)
+				}
+			}
+		}
+		return fmt.Errorf("resuming instance: %w", err)
+	}
+
+	if opts.asJSON {
+		return printJSONTo(out, res)
+	}
+	if res.Preview {
+		fmt.Fprintln(out)
+		if res.Message != "" {
+			fmt.Fprintf(out, "  %s\n\n", res.Message)
+		}
+		printResumeOptionsTableTo(out, "Exact GPU matches", res.ExactMatches)
+		printResumeOptionsTableTo(out, "Cross-GPU alternatives", res.Alternatives)
+		return nil
+	}
+
+	gpu := res.GPUType
+	if res.GPUCount > 1 {
+		gpu = fmt.Sprintf("%dx %s", res.GPUCount, res.GPUType)
+	}
+	fmt.Fprintln(out)
+	fmt.Fprintf(out, "  Instance resuming: %s (%s)\n", res.Name, gpu)
+	fmt.Fprintf(out, "  New ID:       %s\n", res.ID)
+	fmt.Fprintf(out, "  Resumed from: %s\n", res.ResumedFrom)
+	fmt.Fprintf(out, "  Location:     %s\n", res.Location)
+	fmt.Fprintf(out, "  Cost:         $%.2f/hr\n", res.CostPerHour)
+	if res.StorageID != "" {
+		fmt.Fprintf(out, "  Volume:       %s, at /workspace\n", res.StorageID)
+	}
+	fmt.Fprintln(out)
+	fmt.Fprintf(out, "  Track boot status: runcrate instances status %s\n", res.ID)
+	fmt.Fprintln(out)
+	return nil
+}
+
+func newResumeCmd() *cobra.Command {
+	var localJSON bool
+	cmd := &cobra.Command{
+		Use:   "resume <name-or-id>",
+		Short: "Resume a paused instance on a live GPU with its volume attached",
+		Long: `Resume a paused instance across any region or GPU with its volume attached.
+
+Without --yes or --option, prints live availability and hourly pricing first so
+nothing is launched unexpectedly. Never silently swaps GPU types: if your exact
+GPU is sold out, live cross-GPU alternatives are shown so you can pick one
+explicitly with --option <option-id>.`,
+		Example: `  runcrate resume train-box
+  runcrate resume train-box --yes
+  runcrate resume train-box --yes --max-price 2.80
+  runcrate resume train-box --option <option-id> --expected-rate 2.49`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			optionID, _ := cmd.Flags().GetString("option")
+			expectedRate, _ := cmd.Flags().GetFloat64("expected-rate")
+			maxPrice, _ := cmd.Flags().GetFloat64("max-price")
+			confirm, _ := cmd.Flags().GetBool("yes")
+			includeCommunity, _ := cmd.Flags().GetBool("include-community")
+			includeSpot, _ := cmd.Flags().GetBool("include-spot")
+			idempotencyKey, _ := cmd.Flags().GetString("idempotency-key")
+
+			opts := resumeOptions{
+				optionID:         optionID,
+				optionChanged:    cmd.Flags().Changed("option"),
+				expectedRate:     expectedRate,
+				expectedChanged:  cmd.Flags().Changed("expected-rate"),
+				maxPrice:         maxPrice,
+				maxPriceChanged:  cmd.Flags().Changed("max-price"),
+				confirm:          confirm,
+				includeCommunity: includeCommunity,
+				includeSpot:      includeSpot,
+				idempotencyKey:   idempotencyKey,
+				asJSON:           jsonOutput || localJSON,
+			}
+			if err := validateResumeOptions(&opts); err != nil {
+				return err
+			}
+			cmd.SilenceUsage = true
+
+			client, err := loadClient()
+			if err != nil {
+				return err
+			}
+			return runResumeWithClient(os.Stdout, client, args[0], opts)
+		},
+	}
+	cmd.Flags().String("option", "", "Explicit option_id from 'runcrate resume <name>' (including cross-GPU alternatives)")
+	cmd.Flags().Float64("expected-rate", 0, "Expected $/hr rate; refuses launch if live price rose more than 2%")
+	cmd.Flags().Float64("max-price", 0, "Maximum $/hr price cap; keeps instance paused if live price is higher")
+	cmd.Flags().BoolP("yes", "y", false, "Confirm resuming on the cheapest exact-match GPU without preview")
+	cmd.Flags().Bool("include-community", false, "Include community host options")
+	cmd.Flags().Bool("include-spot", false, "Include spot options")
+	cmd.Flags().String("idempotency-key", "", "Idempotency key to prevent duplicate resumes on retry")
+	cmd.Flags().BoolVar(&localJSON, "json", false, "Output as JSON")
+	return cmd
 }
 
 // ── status ──────────────────────────────────────────────────────────────────
@@ -617,6 +1055,8 @@ func init() {
 	instancesCreateCmd.Flags().String("volume", "", "Storage volume ID to attach, from 'runcrate volumes list'; its files are at /workspace")
 	instancesCreateCmd.Flags().String("max-runtime", "",
 		"Stop the instance automatically after this long, 5m to 168h (e.g. 4h). Recommended for unattended work")
+	instancesCreateCmd.Flags().String("auto-stop-action", "",
+		"Action when max-runtime or idle-stop triggers: pause (requires --volume) or terminate")
 	addInstanceOnlyFlags(instancesCreateCmd)
 
 	// auto-stop
@@ -624,6 +1064,8 @@ func init() {
 		"Total time the instance may run, counted from when it started, 5m to 168h (e.g. 8h), or off")
 	instancesAutoStopCmd.Flags().String("idle-stop", "",
 		"Stop after this long with GPU use under 5% and nobody connected, 5m to 24h (e.g. 30m), or off")
+	instancesAutoStopCmd.Flags().String("auto-stop-action", "",
+		"Action when auto-stop triggers: pause (requires an attached volume) or terminate")
 
 	// Wire subcommands
 	instancesCmd.AddCommand(instancesListCmd)
@@ -631,7 +1073,11 @@ func init() {
 	instancesCmd.AddCommand(instancesCreateCmd)
 	instancesCmd.AddCommand(instancesInfoCmd)
 	instancesCmd.AddCommand(instancesAutoStopCmd)
+	instancesCmd.AddCommand(newPauseCmd())
+	instancesCmd.AddCommand(newResumeCmd())
 	instancesCmd.AddCommand(instancesStatusCmd)
 	instancesCmd.AddCommand(instancesDeleteCmd)
 	rootCmd.AddCommand(instancesCmd)
+	rootCmd.AddCommand(newPauseCmd())
+	rootCmd.AddCommand(newResumeCmd())
 }
