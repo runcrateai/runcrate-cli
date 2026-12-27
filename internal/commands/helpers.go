@@ -90,7 +90,7 @@ func statusColor(status string) string {
 		return "● " + status
 	case "paused":
 		return "◐ " + status
-	case "creating", "deploying", "awaiting_provider", "queued", "starting", "provisioning", "installing", "terminating":
+	case "creating", "deploying", "awaiting_provider", "queued", "starting", "provisioning", "installing", "pausing", "terminating":
 		return "◌ " + status
 	case "terminated", "failed", "cancelled", "timed_out":
 		return "✕ " + status

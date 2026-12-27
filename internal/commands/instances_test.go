@@ -272,6 +272,9 @@ func TestPauseResumeHelpers(t *testing.T) {
 	if got := statusColor("paused"); got != "◐ paused" {
 		t.Errorf("statusColor(paused) = %q, want ◐ paused", got)
 	}
+	if got := statusColor("pausing"); got != "◌ pausing" {
+		t.Errorf("statusColor(pausing) = %q, want ◌ pausing", got)
+	}
 	if got := stopReasonText("paused"); got != "Paused on request" {
 		t.Errorf("stopReasonText(paused) = %q", got)
 	}
@@ -361,18 +364,29 @@ func TestRunPauseAndResumeFlows(t *testing.T) {
 
 	client := api.NewClient("rc_live_test", server.URL)
 
-	// Pause human output
+	// Volume-only pause prints prominent warning at the bottom
 	var buf bytes.Buffer
 	if err := runPauseWithClient(&buf, client, "inst-1", false); err != nil {
 		t.Fatalf("runPauseWithClient: %v", err)
 	}
-	if !strings.Contains(buf.String(), "$0.00/hr") || !strings.Contains(buf.String(), "runcrate resume inst-1") {
-		t.Errorf("unexpected pause output: %s", buf.String())
+	pauseOut := buf.String()
+	for _, want := range []string{
+		"$0.00/hr",
+		"runcrate resume inst-1",
+		"WARNING: Only /workspace was saved on this instance.",
+		"outside /workspace will not persist when you resume.",
+	} {
+		if !strings.Contains(pauseOut, want) {
+			t.Errorf("volume-only pause output missing %q:\n%s", want, pauseOut)
+		}
+	}
+	if strings.LastIndex(pauseOut, "WARNING:") < strings.LastIndex(pauseOut, "runcrate resume inst-1") {
+		t.Errorf("expected volume-only warning at bottom of pause output:\n%s", pauseOut)
 	}
 
 	// Resume preview prints exact float rate, tier flags, community/spot/min tags, and incomplete note
 	buf.Reset()
-	if err := runResumeWithClient(&buf, client, "inst-1", resumeOptions{includeCommunity: true, includeSpot: true}); err != nil {
+	if err := runResumeWithClient(strings.NewReader(""), &buf, &bytes.Buffer{}, client, "inst-1", resumeOptions{includeCommunity: true, includeSpot: true}); err != nil {
 		t.Fatalf("runResumeWithClient(preview): %v", err)
 	}
 	out := buf.String()
@@ -384,7 +398,7 @@ func TestRunPauseAndResumeFlows(t *testing.T) {
 
 	// Resume OUT_OF_STOCK prints cross-GPU alternatives table and returns error
 	buf.Reset()
-	err := runResumeWithClient(&buf, client, "inst-1", resumeOptions{optionID: "oos", optionChanged: true})
+	err := runResumeWithClient(nil, &buf, nil, client, "inst-1", resumeOptions{optionID: "oos", optionChanged: true})
 	if err == nil {
 		t.Fatal("expected OUT_OF_STOCK error")
 	}
@@ -394,10 +408,358 @@ func TestRunPauseAndResumeFlows(t *testing.T) {
 
 	// Resume confirmed prints new instance receipt
 	buf.Reset()
-	if err := runResumeWithClient(&buf, client, "inst-1", resumeOptions{confirm: true}); err != nil {
+	if err := runResumeWithClient(nil, &buf, nil, client, "inst-1", resumeOptions{confirm: true}); err != nil {
 		t.Fatalf("runResumeWithClient(confirm): %v", err)
 	}
 	if !strings.Contains(buf.String(), "inst-2") || !strings.Contains(buf.String(), "Resumed from: inst-1") {
 		t.Errorf("unexpected confirm output:\n%s", buf.String())
+	}
+}
+
+func TestRunPause_FullEnvSuppressesVolumeOnlyWarning(t *testing.T) {
+	cases := []struct {
+		name         string
+		statusCode   int
+		body         string
+		wantContains []string
+	}{
+		{
+			name:       "202 full-env pausing",
+			statusCode: http.StatusAccepted,
+			body:       `{"data":{"id":"inst-1","status":"pausing","pause_phase":"capturing","snapshot_id":"snap-1","paused_reason":"user","workspace_used_bytes":52428800,"storage":{"id":"vol-1","name":"data","size_gb":100,"backend":"runcrate"}}}`,
+			wantContains: []string{
+				"Instance pausing: inst-1",
+				"◌ pausing",
+				"Phase:       capturing",
+				"Full environment + /workspace",
+				"runcrate instances status inst-1",
+				"runcrate resume inst-1",
+			},
+		},
+		{
+			name:       "200 idempotent full-env paused",
+			statusCode: http.StatusOK,
+			body:       `{"data":{"id":"inst-1","status":"paused","paused_at":"2026-12-27T05:00:00Z","paused_reason":"user","cost_per_hour":0,"workspace_used_bytes":52428800,"storage":{"id":"vol-1","name":"data","size_gb":100,"backend":"runcrate"},"env_snapshot":{"id":"snap-1","uncompressed_bytes":1073741824,"compressed_bytes":268435456}}}`,
+			wantContains: []string{
+				"Instance paused: inst-1",
+				"◐ paused",
+				"$0.00/hr",
+				"Full environment + /workspace",
+				"runcrate resume inst-1",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1":
+					w.Write([]byte(`{"data":{"id":"inst-1","name":"train","status":"running"}}`))
+				case r.Method == "POST" && r.URL.Path == "/api/v1/instances/inst-1/pause":
+					w.WriteHeader(tc.statusCode)
+					w.Write([]byte(tc.body))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			var buf bytes.Buffer
+			if err := runPauseWithClient(&buf, api.NewClient("rc_live_test", server.URL), "inst-1", false); err != nil {
+				t.Fatalf("runPauseWithClient: %v", err)
+			}
+			out := buf.String()
+			for _, want := range tc.wantContains {
+				if !strings.Contains(out, want) {
+					t.Errorf("output missing %q:\n%s", want, out)
+				}
+			}
+			if strings.Contains(out, "WARNING:") || strings.Contains(out, "Only /workspace was saved") {
+				t.Errorf("full-env pause unexpectedly printed volume-only warning:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestRunResume_InteractiveAndPipedConfirmation(t *testing.T) {
+	defaultQuote := `{"data":{"instance_id":"inst-1","name":"mono-mi350x","paused_at":"2026-12-27T04:00:00Z","paused_reason":"user","last_hourly_rate":2.49,"out_of_stock":false,"incomplete":false,"exact_matches":[{"option_id":"opt-1","gpu_type":"MI350X","gpu_count":1,"region":"dallas-usa-1","location":"Dallas, USA","hourly_rate":2.49,"deployment_type":"vm","host_tier":"datacenter"},{"option_id":"opt-2","gpu_type":"MI350X","gpu_count":1,"region":"virginia-usa-1","location":"Virginia, USA","hourly_rate":1.95,"deployment_type":"vm","host_tier":"community","capacity_tier":"spot"}],"alternatives":[],"volume":{"id":"vol-1","size_gb":100,"status":"active","attachable":true},"quoted_at":"2026-12-27T04:05:00Z"}}`
+
+	t.Run("piped echo y launches with quoted rate", func(t *testing.T) {
+		var postCount int
+		var gotReq api.ResumeRequest
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1":
+				w.Write([]byte(`{"data":{"id":"inst-1","name":"mono-mi350x","status":"paused"}}`))
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+				w.Write([]byte(defaultQuote))
+			case r.Method == "POST" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+				postCount++
+				json.NewDecoder(r.Body).Decode(&gotReq)
+				w.Write([]byte(`{"data":{"id":"inst-2","resumed_from":"inst-1","name":"mono-mi350x","status":"deploying","gpu_type":"MI350X","gpu_count":1,"region":"dallas-usa-1","location":"Dallas, USA","cost_per_hour":2.49,"storage_id":"vol-1"}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+
+		var out, errOut bytes.Buffer
+		if err := runResumeWithClient(strings.NewReader("y\n"), &out, &errOut, api.NewClient("rc_live_test", server.URL), "inst-1", resumeOptions{}); err != nil {
+			t.Fatalf("runResumeWithClient: %v", err)
+		}
+		if postCount != 1 {
+			t.Fatalf("POST /resume count = %d, want 1", postCount)
+		}
+		if !gotReq.Confirm || gotReq.OptionID != "" {
+			t.Errorf("unexpected POST body: %+v", gotReq)
+		}
+		if gotReq.ExpectedHourlyRate == nil || *gotReq.ExpectedHourlyRate != 2.49 {
+			t.Errorf("expected_hourly_rate = %v, want 2.49", gotReq.ExpectedHourlyRate)
+		}
+		if !strings.Contains(errOut.String(), "Resume on 1x MI350X ($2.49/hr in Dallas, USA)? [y/N]") {
+			t.Errorf("prompt missing on stderr: %q", errOut.String())
+		}
+		if !strings.Contains(out.String(), "Instance resuming: mono-mi350x (MI350X)") || !strings.Contains(out.String(), "New ID:       inst-2") {
+			t.Errorf("resume receipt missing on stdout:\n%s", out.String())
+		}
+	})
+
+	t.Run("piped printf y without newline launches", func(t *testing.T) {
+		var postCount int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1":
+				w.Write([]byte(`{"data":{"id":"inst-1","name":"mono-mi350x","status":"paused"}}`))
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+				w.Write([]byte(defaultQuote))
+			case r.Method == "POST" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+				postCount++
+				w.Write([]byte(`{"data":{"id":"inst-2","resumed_from":"inst-1","name":"mono-mi350x","status":"deploying","gpu_type":"MI350X","gpu_count":1,"location":"Dallas, USA","cost_per_hour":2.49}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+
+		var out, errOut bytes.Buffer
+		if err := runResumeWithClient(strings.NewReader("y"), &out, &errOut, api.NewClient("rc_live_test", server.URL), "inst-1", resumeOptions{}); err != nil {
+			t.Fatalf("runResumeWithClient: %v", err)
+		}
+		if postCount != 1 {
+			t.Fatalf("POST /resume count = %d, want 1", postCount)
+		}
+	})
+
+	t.Run("piped yes respects max-price and carries tier flags", func(t *testing.T) {
+		var gotReq api.ResumeRequest
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1":
+				w.Write([]byte(`{"data":{"id":"inst-1","name":"mono-mi350x","status":"paused"}}`))
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+				w.Write([]byte(defaultQuote))
+			case r.Method == "POST" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+				json.NewDecoder(r.Body).Decode(&gotReq)
+				w.Write([]byte(`{"data":{"id":"inst-2","resumed_from":"inst-1","name":"mono-mi350x","status":"deploying","gpu_type":"MI350X","gpu_count":1,"location":"Virginia, USA","cost_per_hour":1.95}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+
+		var out, errOut bytes.Buffer
+		opts := resumeOptions{maxPrice: 2.00, maxPriceChanged: true}
+		if err := runResumeWithClient(strings.NewReader("YES\n"), &out, &errOut, api.NewClient("rc_live_test", server.URL), "inst-1", opts); err != nil {
+			t.Fatalf("runResumeWithClient: %v", err)
+		}
+		if !strings.Contains(errOut.String(), "$1.95/hr in Virginia, USA") {
+			t.Errorf("prompt did not select option within --max-price: %q", errOut.String())
+		}
+		if !strings.Contains(out.String(), "--yes --expected-rate 1.95 --max-price 2 --include-community --include-spot") {
+			t.Errorf("preview hint missing --max-price flag:\n%s", out.String())
+		}
+		if gotReq.ExpectedHourlyRate == nil || *gotReq.ExpectedHourlyRate != 1.95 {
+			t.Errorf("expected_hourly_rate = %v, want 1.95", gotReq.ExpectedHourlyRate)
+		}
+		if gotReq.MaxHourlyRate == nil || *gotReq.MaxHourlyRate != 2.00 {
+			t.Errorf("max_hourly_rate = %v, want 2.00", gotReq.MaxHourlyRate)
+		}
+		if !gotReq.IncludeCommunity || !gotReq.IncludeSpot {
+			t.Errorf("tier flags not carried for matched option: %+v", gotReq)
+		}
+	})
+
+	t.Run("piped y preserves explicit --expected-rate", func(t *testing.T) {
+		var gotReq api.ResumeRequest
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1":
+				w.Write([]byte(`{"data":{"id":"inst-1","name":"mono-mi350x","status":"paused"}}`))
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+				w.Write([]byte(defaultQuote))
+			case r.Method == "POST" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+				json.NewDecoder(r.Body).Decode(&gotReq)
+				w.Write([]byte(`{"data":{"id":"inst-2","resumed_from":"inst-1","name":"mono-mi350x","status":"deploying","gpu_type":"MI350X","gpu_count":1,"location":"Dallas, USA","cost_per_hour":2.49}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+
+		opts := resumeOptions{expectedRate: 2.50, expectedChanged: true}
+		if err := runResumeWithClient(strings.NewReader("y\n"), &bytes.Buffer{}, &bytes.Buffer{}, api.NewClient("rc_live_test", server.URL), "inst-1", opts); err != nil {
+			t.Fatalf("runResumeWithClient: %v", err)
+		}
+		if gotReq.ExpectedHourlyRate == nil || *gotReq.ExpectedHourlyRate != 2.50 {
+			t.Errorf("expected_hourly_rate = %v, want 2.50", gotReq.ExpectedHourlyRate)
+		}
+	})
+
+	t.Run("piped n and bare Enter decline without POST", func(t *testing.T) {
+		for _, input := range []string{"n\n", "\n"} {
+			var postCount int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1":
+					w.Write([]byte(`{"data":{"id":"inst-1","name":"mono-mi350x","status":"paused"}}`))
+				case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+					w.Write([]byte(defaultQuote))
+				case r.Method == "POST" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+					postCount++
+					w.WriteHeader(http.StatusInternalServerError)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+
+			var out bytes.Buffer
+			err := runResumeWithClient(strings.NewReader(input), &out, &bytes.Buffer{}, api.NewClient("rc_live_test", server.URL), "inst-1", resumeOptions{})
+			server.Close()
+			if err != nil {
+				t.Fatalf("runResumeWithClient(%q): %v", input, err)
+			}
+			if postCount != 0 {
+				t.Errorf("POST /resume count for %q = %d, want 0", input, postCount)
+			}
+			if !strings.Contains(out.String(), "Instance remains paused at $0.00/hr.") {
+				t.Errorf("missing declined message for %q:\n%s", input, out.String())
+			}
+		}
+	})
+
+	t.Run("empty EOF stdin stays preview-only without POST", func(t *testing.T) {
+		var postCount int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1":
+				w.Write([]byte(`{"data":{"id":"inst-1","name":"mono-mi350x","status":"paused"}}`))
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+				w.Write([]byte(defaultQuote))
+			case r.Method == "POST":
+				postCount++
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+
+		var out bytes.Buffer
+		if err := runResumeWithClient(strings.NewReader(""), &out, &bytes.Buffer{}, api.NewClient("rc_live_test", server.URL), "inst-1", resumeOptions{}); err != nil {
+			t.Fatalf("runResumeWithClient: %v", err)
+		}
+		if postCount != 0 {
+			t.Errorf("POST /resume count = %d, want 0", postCount)
+		}
+		if !strings.Contains(out.String(), "--yes --expected-rate 2.49") {
+			t.Errorf("expected preview hint on stdout:\n%s", out.String())
+		}
+	})
+
+	t.Run("never prompts on out-of-stock, blocked volume, over max-price, or --json", func(t *testing.T) {
+		noPromptCases := []struct {
+			name  string
+			quote string
+			opts  resumeOptions
+		}{
+			{
+				name:  "out of stock",
+				quote: `{"data":{"instance_id":"inst-1","name":"mono-mi350x","out_of_stock":true,"exact_matches":[],"alternatives":[{"option_id":"opt-alt","gpu_type":"H100","gpu_count":1,"location":"Oslo, Norway","hourly_rate":2.49,"deployment_type":"vm","host_tier":"datacenter"}],"volume":{"id":"vol-1","size_gb":100,"status":"active","attachable":true}}}`,
+			},
+			{
+				name:  "blocked volume",
+				quote: `{"data":{"instance_id":"inst-1","name":"mono-mi350x","out_of_stock":false,"exact_matches":[{"option_id":"opt-1","gpu_type":"MI350X","gpu_count":1,"location":"Dallas, USA","hourly_rate":2.49,"deployment_type":"vm","host_tier":"datacenter"}],"alternatives":[],"volume":{"id":"vol-1","size_gb":100,"status":"active","attachable":false,"error":"Volume is currently mounted on another instance."}}}`,
+			},
+			{
+				name:  "blocked volume with empty id (VOLUME_DELETED)",
+				quote: `{"data":{"instance_id":"inst-1","name":"mono-mi350x","out_of_stock":false,"exact_matches":[{"option_id":"opt-1","gpu_type":"MI350X","gpu_count":1,"location":"Dallas, USA","hourly_rate":2.49,"deployment_type":"vm","host_tier":"datacenter"}],"alternatives":[],"volume":{"id":"","attachable":false,"code":"VOLUME_DELETED","error":"No storage volume is recorded on this paused instance."}}}`,
+			},
+			{
+				name:  "all exact matches exceed max-price",
+				quote: defaultQuote,
+				opts:  resumeOptions{maxPrice: 1.00, maxPriceChanged: true},
+			},
+			{
+				name:  "json preview",
+				quote: defaultQuote,
+				opts:  resumeOptions{asJSON: true},
+			},
+		}
+
+		for _, tc := range noPromptCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var postCount int
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1":
+						w.Write([]byte(`{"data":{"id":"inst-1","name":"mono-mi350x","status":"paused"}}`))
+					case r.Method == "GET" && r.URL.Path == "/api/v1/instances/inst-1/resume":
+						w.Write([]byte(tc.quote))
+					case r.Method == "POST":
+						postCount++
+						w.WriteHeader(http.StatusInternalServerError)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer server.Close()
+
+				var out, errOut bytes.Buffer
+				if err := runResumeWithClient(strings.NewReader("y\n"), &out, &errOut, api.NewClient("rc_live_test", server.URL), "inst-1", tc.opts); err != nil {
+					t.Fatalf("runResumeWithClient: %v", err)
+				}
+				if postCount != 0 {
+					t.Errorf("POST /resume count = %d, want 0", postCount)
+				}
+				if errOut.Len() != 0 {
+					t.Errorf("unexpected prompt written to stderr: %q", errOut.String())
+				}
+				if strings.HasPrefix(tc.name, "blocked volume") && strings.Contains(out.String(), "--yes --expected-rate") {
+					t.Errorf("blocked volume unexpectedly printed actionable --yes hint:\n%s", out.String())
+				}
+				if tc.opts.asJSON {
+					var parsed api.ResumeQuote
+					if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+						t.Errorf("invalid JSON output: %v\n%s", err, out.String())
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestFormatScheduleRunResult_PausingVsPaused(t *testing.T) {
+	pausing := formatScheduleRunResult(&api.ScheduleRun{
+		Paused: &api.PauseResponse{ID: "inst-1", Status: "pausing"},
+	})
+	if strings.Contains(pausing, "$0/hr") || !strings.Contains(pausing, "Pausing instance inst-1") {
+		t.Errorf("unexpected pausing schedule message: %q", pausing)
+	}
+	paused := formatScheduleRunResult(&api.ScheduleRun{
+		Paused: &api.PauseResponse{ID: "inst-1", Status: "paused"},
+	})
+	if !strings.Contains(paused, "Paused instance inst-1") || !strings.Contains(paused, "$0/hr") {
+		t.Errorf("unexpected paused schedule message: %q", paused)
 	}
 }

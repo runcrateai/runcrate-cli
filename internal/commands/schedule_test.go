@@ -510,7 +510,7 @@ func TestScheduleRunNowPausedAndResumedOnTheWire(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run-now pause: %v", err)
 	}
-	if run.Paused == nil || run.Paused.ID != "dep-1" || run.Paused.CostPerHour != 0 || run.Schedule.MaxRuntimeMinutes != nil {
+	if run.Paused == nil || run.Paused.ID != "dep-1" || run.Paused.CostPerHour == nil || *run.Paused.CostPerHour != 0 || run.Schedule.MaxRuntimeMinutes != nil {
 		t.Errorf("run-now pause = %+v", run)
 	}
 	if msg := formatScheduleRunResult(run); !strings.Contains(msg, "Paused instance dep-1") || !strings.Contains(msg, "$0/hr") {
