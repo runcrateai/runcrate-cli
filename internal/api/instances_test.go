@@ -418,12 +418,65 @@ func TestPauseInstance(t *testing.T) {
 	if method != "POST" || path != "/api/v1/instances/inst-1/pause" {
 		t.Errorf("request = %s %s, want POST /api/v1/instances/inst-1/pause", method, path)
 	}
-	if res.Status != "paused" || res.CostPerHour != 0 {
+	if res.Status != "paused" || res.CostPerHour == nil || *res.CostPerHour != 0 {
 		t.Errorf("unexpected response: %+v", res)
 	}
 	if res.Storage == nil || res.Storage.ID != "vol-1" || res.Storage.SizeGB != 100 {
 		t.Errorf("unexpected storage: %+v", res.Storage)
 	}
+	if res.EnvSnapshot != nil || res.SnapshotID != "" || res.PausePhase != "" {
+		t.Errorf("volume-only pause unexpectedly populated full-env fields: %+v", res)
+	}
+}
+
+func TestPauseInstance_FullEnvResponses(t *testing.T) {
+	t.Run("202 pausing", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+			w.Write([]byte(`{"data":{"id":"inst-1","status":"pausing","pause_phase":"capturing","snapshot_id":"snap-1","paused_reason":"user","workspace_used_bytes":52428800,"storage":{"id":"vol-1","name":"data","size_gb":100,"backend":"runcrate"}}}`))
+		}))
+		defer server.Close()
+
+		res, err := NewClient("rc_live_test", server.URL).PauseInstance("inst-1")
+		if err != nil {
+			t.Fatalf("PauseInstance() error: %v", err)
+		}
+		if res.Status != "pausing" || res.PausePhase != "capturing" || res.SnapshotID != "snap-1" {
+			t.Errorf("unexpected pausing response: %+v", res)
+		}
+		if res.CostPerHour != nil {
+			t.Errorf("expected nil CostPerHour on 202 pausing, got %v", *res.CostPerHour)
+		}
+		rawJSON, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if string(rawJSON) == "" || json.Valid(rawJSON) == false {
+			t.Fatalf("invalid JSON: %s", rawJSON)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rawJSON, &m); err != nil {
+			t.Fatalf("json.Unmarshal: %v", err)
+		}
+		if _, has := m["cost_per_hour"]; has {
+			t.Errorf("202 pausing JSON should omit cost_per_hour, got: %s", rawJSON)
+		}
+	})
+
+	t.Run("200 idempotent paused with env_snapshot", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(`{"data":{"id":"inst-1","status":"paused","paused_at":"2026-12-27T05:00:00Z","paused_reason":"user","cost_per_hour":0,"workspace_used_bytes":52428800,"storage":{"id":"vol-1","name":"data","size_gb":100,"backend":"runcrate"},"env_snapshot":{"id":"snap-1","uncompressed_bytes":1073741824,"compressed_bytes":268435456}}}`))
+		}))
+		defer server.Close()
+
+		res, err := NewClient("rc_live_test", server.URL).PauseInstance("inst-1")
+		if err != nil {
+			t.Fatalf("PauseInstance() error: %v", err)
+		}
+		if res.EnvSnapshot == nil || res.EnvSnapshot.ID != "snap-1" || res.EnvSnapshot.CompressedBytes != 268435456 {
+			t.Errorf("unexpected env_snapshot: %+v", res.EnvSnapshot)
+		}
+	})
 }
 
 func TestPauseInstance_CapacityOverflow(t *testing.T) {

@@ -776,6 +776,9 @@ func formatScheduleRunResult(run *api.ScheduleRun) string {
 	case run.Instance != nil:
 		return fmt.Sprintf("Started instance %s (%s). Track it with: runcrate instances status %s", run.Instance.Name, run.Instance.ID, run.Instance.ID)
 	case run.Paused != nil:
+		if strings.EqualFold(run.Paused.Status, "pausing") {
+			return fmt.Sprintf("Pausing instance %s (GPU billing stops once paused). Track it with: runcrate instances status %s", run.Paused.ID, run.Paused.ID)
+		}
 		return fmt.Sprintf("Paused instance %s (GPU billing is now $0/hr).", run.Paused.ID)
 	case run.Resumed != nil:
 		label := run.Resumed.Name

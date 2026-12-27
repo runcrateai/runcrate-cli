@@ -100,15 +100,26 @@ type PauseStorage struct {
 	Backend string `json:"backend"`
 }
 
+// PauseEnvSnapshot summarizes the full-environment OS snapshot retained when a
+// full-environment instance is paused.
+type PauseEnvSnapshot struct {
+	ID                string `json:"id"`
+	UncompressedBytes int64  `json:"uncompressed_bytes,omitempty"`
+	CompressedBytes   int64  `json:"compressed_bytes,omitempty"`
+}
+
 // PauseResponse is returned by POST /api/v1/instances/{id}/pause.
 type PauseResponse struct {
-	ID                 string        `json:"id"`
-	Status             string        `json:"status"`
-	PausedAt           string        `json:"paused_at"`
-	PausedReason       string        `json:"paused_reason"`
-	CostPerHour        float64       `json:"cost_per_hour"`
-	WorkspaceUsedBytes *int64        `json:"workspace_used_bytes"`
-	Storage            *PauseStorage `json:"storage"`
+	ID                 string            `json:"id"`
+	Status             string            `json:"status"`
+	PausePhase         string            `json:"pause_phase,omitempty"`
+	SnapshotID         string            `json:"snapshot_id,omitempty"`
+	PausedAt           string            `json:"paused_at,omitempty"`
+	PausedReason       string            `json:"paused_reason,omitempty"`
+	CostPerHour        *float64          `json:"cost_per_hour,omitempty"`
+	WorkspaceUsedBytes *int64            `json:"workspace_used_bytes"`
+	Storage            *PauseStorage     `json:"storage"`
+	EnvSnapshot        *PauseEnvSnapshot `json:"env_snapshot,omitempty"`
 }
 
 // ResumeOption is a live GPU option returned for resuming a paused instance.

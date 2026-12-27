@@ -587,12 +587,13 @@ func newPauseCmd() *cobra.Command {
 	var localJSON bool
 	cmd := &cobra.Command{
 		Use:   "pause <name-or-id>",
-		Short: "Sync /workspace to volume and release the GPU ($0/hr compute)",
-		Long: `Pause a running on-demand instance with an attached volume.
+		Short: "Pause a running instance and release the GPU ($0/hr compute)",
+		Long: `Pause a running on-demand instance with an attached volume and release the GPU
+($0/hr compute while paused; only storage billing continues).
 
-Verifies /workspace fits inside the attached volume and flushes all files to
-persistent storage before releasing the underlying GPU ($0/hr compute while
-paused; only volume storage continues). If /workspace exceeds the volume limit
+On full-environment instances, your OS state and /workspace are both saved. On
+volume-only instances, only /workspace is saved and files or packages outside
+/workspace will not persist on resume. If /workspace exceeds the volume limit
 or final sync cannot complete, pause aborts safely and leaves the GPU running.`,
 		Example: "  runcrate pause train-box\n  runcrate instances pause train-box --json",
 		Args:    cobra.ExactArgs(1),
@@ -609,13 +610,23 @@ or final sync cannot complete, pause aborts safely and leaves the GPU running.`,
 	return cmd
 }
 
+// isFullEnvPause reports whether a pause response came from a full-environment
+// pause (which snapshots OS state in addition to /workspace) rather than a
+// volume-only pause.
+func isFullEnvPause(res *api.PauseResponse) bool {
+	if res == nil {
+		return false
+	}
+	return strings.EqualFold(res.Status, "pausing") || res.SnapshotID != "" || res.EnvSnapshot != nil
+}
+
 func runPauseWithClient(out io.Writer, client *api.Client, ref string, asJSON bool) error {
 	id, err := resolveInstanceID(client, ref)
 	if err != nil {
 		return err
 	}
 	if !asJSON {
-		fmt.Fprintf(out, "Syncing /workspace and pausing %s...\n", ref)
+		fmt.Fprintf(out, "Pausing %s...\n", ref)
 	}
 	res, err := client.PauseInstance(id)
 	if err != nil {
@@ -624,11 +635,43 @@ func runPauseWithClient(out io.Writer, client *api.Client, ref string, asJSON bo
 	if asJSON {
 		return printJSONTo(out, res)
 	}
+	if strings.EqualFold(res.Status, "pausing") {
+		fmt.Fprintln(out)
+		fmt.Fprintf(out, "  Instance pausing: %s\n", ref)
+		fmt.Fprintf(out, "  ID:          %s\n", res.ID)
+		fmt.Fprintf(out, "  Status:      %s\n", statusColor(res.Status))
+		if res.PausePhase != "" {
+			fmt.Fprintf(out, "  Phase:       %s\n", res.PausePhase)
+		}
+		fmt.Fprintf(out, "  Saved state: Full environment + /workspace\n")
+		if res.WorkspaceUsedBytes != nil {
+			fmt.Fprintf(out, "  Workspace:   %s\n", formatWorkspaceBytes(*res.WorkspaceUsedBytes))
+		}
+		if res.Storage != nil {
+			fmt.Fprintf(out, "  Volume:      %s (%d GB, retained)\n", res.Storage.ID, res.Storage.SizeGB)
+		}
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "  Saving your full environment snapshot in the background. The GPU will")
+		fmt.Fprintln(out, "  be released ($0.00/hr compute) automatically once the snapshot finishes.")
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "  Track pause status with:")
+		fmt.Fprintf(out, "    runcrate instances status %s\n", ref)
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "  Once paused, resume anytime with:")
+		fmt.Fprintf(out, "    runcrate resume %s\n", ref)
+		fmt.Fprintln(out)
+		return nil
+	}
+
+	fullEnv := isFullEnvPause(res)
 	fmt.Fprintln(out)
 	fmt.Fprintf(out, "  Instance paused: %s\n", ref)
 	fmt.Fprintf(out, "  ID:          %s\n", res.ID)
 	fmt.Fprintf(out, "  Status:      %s\n", statusColor(res.Status))
 	fmt.Fprintf(out, "  Compute:     $0.00/hr\n")
+	if fullEnv {
+		fmt.Fprintf(out, "  Saved state: Full environment + /workspace\n")
+	}
 	if res.WorkspaceUsedBytes != nil {
 		fmt.Fprintf(out, "  Synced data: %s\n", formatWorkspaceBytes(*res.WorkspaceUsedBytes))
 	}
@@ -638,6 +681,11 @@ func runPauseWithClient(out io.Writer, client *api.Client, ref string, asJSON bo
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, "  Resume anytime across any available region or GPU with:")
 	fmt.Fprintf(out, "    runcrate resume %s\n", ref)
+	if !fullEnv {
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "  WARNING: Only /workspace was saved on this instance. Installed packages,")
+		fmt.Fprintln(out, "  files, and OS changes outside /workspace will not persist when you resume.")
+	}
 	fmt.Fprintln(out)
 	return nil
 }
@@ -689,17 +737,17 @@ func decodeResumeOptionsFromDetails(raw any) []api.ResumeOption {
 }
 
 type resumeOptions struct {
-	optionID           string
-	optionChanged      bool
-	expectedRate       float64
-	expectedChanged    bool
-	maxPrice           float64
-	maxPriceChanged    bool
-	confirm            bool
-	includeCommunity   bool
-	includeSpot        bool
-	idempotencyKey     string
-	asJSON             bool
+	optionID         string
+	optionChanged    bool
+	expectedRate     float64
+	expectedChanged  bool
+	maxPrice         float64
+	maxPriceChanged  bool
+	confirm          bool
+	includeCommunity bool
+	includeSpot      bool
+	idempotencyKey   string
+	asJSON           bool
 }
 
 func validateResumeOptions(o *resumeOptions) error {
@@ -744,7 +792,26 @@ func formatResumeVolumeLine(v api.ResumeVolumeStatus) string {
 	return fmt.Sprintf("%s (%s)", v.ID, strings.Join(parts, ", "))
 }
 
-func runResumeWithClient(out io.Writer, client *api.Client, ref string, opts resumeOptions) error {
+func selectPromptResumeOption(matches []api.ResumeOption, maxPriceChanged bool, maxPrice float64) (api.ResumeOption, bool) {
+	if len(matches) == 0 {
+		return api.ResumeOption{}, false
+	}
+	if !maxPriceChanged {
+		return matches[0], true
+	}
+	for _, m := range matches {
+		if m.HourlyRate <= maxPrice {
+			return m, true
+		}
+	}
+	return api.ResumeOption{}, false
+}
+
+func runResumeWithClient(in io.Reader, out, errOut io.Writer, client *api.Client, ref string, opts resumeOptions) error {
+	if errOut == nil {
+		errOut = io.Discard
+	}
+
 	id, err := resolveInstanceID(client, ref)
 	if err != nil {
 		return err
@@ -753,6 +820,7 @@ func runResumeWithClient(out io.Writer, client *api.Client, ref string, opts res
 	tierFlags := resumeTierFlags(opts.includeCommunity, opts.includeSpot)
 
 	// Preview-first when neither --option nor --yes is passed.
+	// Supports interactive [y/N] confirmation and piped confirmation (e.g. `echo y | runcrate resume <name>`).
 	if opts.optionID == "" && !opts.confirm {
 		quote, err := client.GetResumeOptions(id, opts.includeCommunity, opts.includeSpot)
 		if err != nil {
@@ -780,12 +848,22 @@ func runResumeWithClient(out io.Writer, client *api.Client, ref string, opts res
 			printResumeOptionsTableTo(out, "Exact GPU matches", quote.ExactMatches)
 		}
 		printResumeOptionsTableTo(out, "Cross-GPU alternatives", quote.Alternatives)
-		if len(quote.ExactMatches) > 0 {
-			top := quote.ExactMatches[0]
+
+		volumeOK := quote.Volume.Attachable || quote.Volume == (api.ResumeVolumeStatus{})
+		top, hasPromptOption := selectPromptResumeOption(quote.ExactMatches, opts.maxPriceChanged, opts.maxPrice)
+		if !volumeOK {
+			fmt.Fprintln(out, "  Resolve the volume issue above before resuming. Your instance remains paused at $0.00/hr.")
+		} else if !quote.OutOfStock && hasPromptOption {
 			exactFlags := resumeTierFlags(opts.includeCommunity || top.HostTier == "community", opts.includeSpot || top.CapacityTier == "spot")
 			rateStr := strconv.FormatFloat(top.HourlyRate, 'f', -1, 64)
+			maxPriceFlag := ""
+			if opts.maxPriceChanged {
+				maxPriceFlag = " --max-price " + strconv.FormatFloat(opts.maxPrice, 'f', -1, 64)
+			}
 			fmt.Fprintf(out, "  Resume on cheapest exact match ($%.2f/hr in %s):\n", top.HourlyRate, top.Location)
-			fmt.Fprintf(out, "    runcrate resume %s --yes --expected-rate %s%s\n", ref, rateStr, exactFlags)
+			fmt.Fprintf(out, "    runcrate resume %s --yes --expected-rate %s%s%s\n", ref, rateStr, maxPriceFlag, exactFlags)
+		} else if !quote.OutOfStock && opts.maxPriceChanged && len(quote.ExactMatches) > 0 {
+			fmt.Fprintf(out, "  No exact match is within your $%.2f/hr --max-price cap. Instance remains paused at $0.00/hr.\n", opts.maxPrice)
 		} else if len(quote.Alternatives) > 0 {
 			fmt.Fprintln(out, "  Resume on an alternative GPU:")
 			fmt.Fprintf(out, "    runcrate resume %s --option <option-id>%s\n", ref, tierFlags)
@@ -793,7 +871,38 @@ func runResumeWithClient(out io.Writer, client *api.Client, ref string, opts res
 			fmt.Fprintln(out, "  No compatible GPUs available right now. Your instance remains paused at $0/hr.")
 		}
 		fmt.Fprintln(out)
-		return nil
+
+		if quote.OutOfStock || !hasPromptOption || !volumeOK || in == nil {
+			return nil
+		}
+
+		gpuLabel := fmt.Sprintf("%dx %s", top.GPUCount, top.GPUType)
+		if top.GPUCount <= 0 {
+			gpuLabel = top.GPUType
+		}
+		prompt := fmt.Sprintf("  Resume on %s ($%.2f/hr in %s)? [y/N] ", gpuLabel, top.HourlyRate, top.Location)
+		confirmed, confirmErr := confirm(in, errOut, prompt)
+		if confirmErr != nil {
+			if errors.Is(confirmErr, io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("reading confirmation: %w", confirmErr)
+		}
+		if !confirmed {
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "  Instance remains paused at $0.00/hr.")
+			fmt.Fprintln(out)
+			return nil
+		}
+
+		opts.confirm = true
+		if !opts.expectedChanged && top.HourlyRate > 0 {
+			opts.expectedRate = top.HourlyRate
+			opts.expectedChanged = true
+		}
+		opts.includeCommunity = opts.includeCommunity || top.HostTier == "community"
+		opts.includeSpot = opts.includeSpot || top.CapacityTier == "spot"
+		tierFlags = resumeTierFlags(opts.includeCommunity, opts.includeSpot)
 	}
 
 	req := api.ResumeRequest{
@@ -873,11 +982,13 @@ func newResumeCmd() *cobra.Command {
 		Short: "Resume a paused instance on a live GPU with its volume attached",
 		Long: `Resume a paused instance across any region or GPU with its volume attached.
 
-Without --yes or --option, prints live availability and hourly pricing first so
-nothing is launched unexpectedly. Never silently swaps GPU types: if your exact
+Without --yes or --option, prints live availability and hourly pricing and prompts
+to confirm resuming on the cheapest exact match (works interactively or with
+'echo y | runcrate resume <name>'). Never silently swaps GPU types: if your exact
 GPU is sold out, live cross-GPU alternatives are shown so you can pick one
 explicitly with --option <option-id>.`,
 		Example: `  runcrate resume train-box
+  echo y | runcrate resume train-box
   runcrate resume train-box --yes
   runcrate resume train-box --yes --max-price 2.80
   runcrate resume train-box --option <option-id> --expected-rate 2.49`,
@@ -913,7 +1024,7 @@ explicitly with --option <option-id>.`,
 			if err != nil {
 				return err
 			}
-			return runResumeWithClient(os.Stdout, client, args[0], opts)
+			return runResumeWithClient(os.Stdin, os.Stdout, os.Stderr, client, args[0], opts)
 		},
 	}
 	cmd.Flags().String("option", "", "Explicit option_id from 'runcrate resume <name>' (including cross-GPU alternatives)")
